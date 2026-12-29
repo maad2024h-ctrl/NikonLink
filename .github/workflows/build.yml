@@ -23,14 +23,14 @@ jobs:
           android {
               namespace 'com.nikonlink'
               compileSdk 34
-              defaultConfig { applicationId 'com.nikonlink'; minSdk 29; targetSdk 34; versionCode 2; versionName '2.0' }
+              defaultConfig { applicationId 'com.nikonlink'; minSdk 29; targetSdk 34; versionCode 3; versionName '3.0' }
           }
           EOF
           cat > app/src/main/AndroidManifest.xml <<'EOF'
           <manifest xmlns:android="http://schemas.android.com/apk/res/android">
               <uses-feature android:name="android.hardware.usb.host" />
               <application android:label="NikonLink" android:theme="@android:style/Theme.DeviceDefault">
-                  <activity android:name=".Main" android:exported="true" android:configChanges="orientation|screenSize|keyboardHidden">
+                  <activity android:name=".Pro" android:exported="true" android:configChanges="orientation|screenSize|keyboardHidden">
                       <intent-filter>
                           <action android:name="android.intent.action.MAIN" />
                           <category android:name="android.intent.category.LAUNCHER" />
@@ -261,7 +261,7 @@ jobs:
                   runOnUiThread(() -> liveView.setVisibility(on ? View.VISIBLE : View.GONE));
               }
 
-              // Settings
+              // Settings (the screen itself is in Pro.java)
               static long num(ByteBuffer b, int type) {
                   if (type == 1) return b.get();
                   if (type == 2) return b.get() & 255;
@@ -287,48 +287,7 @@ jobs:
                   if (names != null && v >= 0 && v < names.length) return names[(int) v];
                   return String.valueOf(v);
               }
-              void settings() throws IOException {
-                  int[] codes = {0x500F, 0x5007, 0xD100, 0x5010, 0x5005, 0x500B, 0x500E, 0x500A, 0x500C, 0x5008, 0x5001};
-                  String[] titles = {"ISO الحساسية", "فتحة العدسة Aperture", "سرعة الغالق Shutter", "تعويض التعريض", "توازن الأبيض WB", "قياس الإضاءة", "وضع التصوير", "وضع التركيز", "الفلاش", "البعد البؤري", "البطارية"};
-                  List<String> rows = new ArrayList<>();
-                  List<Object[]> data = new ArrayList<>();
-                  for (int k = 0; k < codes.length; k++) {
-                      byte[] d = cmd(0x1014, null, codes[k]);
-                      if (d == null) continue;
-                      ByteBuffer b = le(d);
-                      b.getShort();
-                      int type = b.getShort(), set = b.get();
-                      if (type < 1 || type > 6) continue;
-                      num(b, type);
-                      long cur = num(b, type);
-                      List<Long> vals = new ArrayList<>();
-                      int form = b.get();
-                      if (form == 2) for (int n = b.getShort(); n > 0; n--) vals.add(num(b, type));
-                      if (form == 1) {
-                          long min = num(b, type), max = num(b, type), step = num(b, type);
-                          for (long v = min; step > 0 && v <= max && vals.size() < 200; v += step) vals.add(v);
-                      }
-                      rows.add(titles[k] + ":  " + show(codes[k], cur));
-                      data.add(new Object[]{codes[k], type, set == 1 ? vals : new ArrayList<Long>(), titles[k]});
-                  }
-                  runOnUiThread(() -> new AlertDialog.Builder(this).setTitle("إعدادات الكاميرا")
-                      .setItems(rows.toArray(new String[0]), (x, i) -> choose(data.get(i))).show());
-              }
-              @SuppressWarnings("unchecked")
-              void choose(Object[] o) {
-                  int code = (Integer) o[0], type = (Integer) o[1];
-                  List<Long> vals = (List<Long>) o[2];
-                  if (vals.isEmpty()) { say("هذا الإعداد للقراءة فقط في الوضع الحالي"); return; }
-                  String[] t = new String[vals.size()];
-                  for (int i = 0; i < t.length; i++) t[i] = show(code, vals.get(i));
-                  new AlertDialog.Builder(this).setTitle((String) o[3]).setItems(t, (x, i) -> run(() -> {
-                      int size = type <= 2 ? 1 : type <= 4 ? 2 : 4;
-                      byte[] d = new byte[size];
-                      for (int k = 0; k < size; k++) d[k] = (byte) (vals.get(i) >> (8 * k));
-                      cmd(0x1016, d, code);
-                      say(resp == 0x2001 ? "تم التغيير: " + t[i] : "رفضت الكاميرا، غيّر قرص الوضع");
-                  })).show();
-              }
+              void settings() throws IOException { }
 
               // Viewer
               void open(int h) {
@@ -397,9 +356,272 @@ jobs:
               }
           }
           EOF
+          cat > app/src/main/java/com/nikonlink/Pro.java <<'EOF'
+          package com.nikonlink;
+
+          import android.app.*;
+          import android.content.*;
+          import android.os.*;
+          import android.view.*;
+          import android.widget.*;
+          import java.nio.*;
+          import java.text.SimpleDateFormat;
+          import java.util.*;
+
+          public class Pro extends Main {
+              static final int[] CODES = {0x500F, 0x5007, 0xD100, 0x5010, 0x5005, 0x500B, 0x500E, 0x500A, 0x500C, 0x5008, 0x5001};
+              static final String[] TITLES = {"ISO الحساسية", "فتحة العدسة", "سرعة الغالق", "تعويض التعريض", "توازن الأبيض", "قياس الإضاءة", "وضع التصوير", "وضع التركيز", "الفلاش", "البعد البؤري", "البطارية"};
+              static final String[] HELP = {
+                  "حساسية الكاميرا للضوء. الرقم الأكبر يعطي صورة أفتح لكن بتشويش أكثر.",
+                  "حجم فتحة العدسة. الرقم الصغير (f/3.5) يدخل ضوءاً أكثر ويعزل الخلفية.",
+                  "مدة دخول الضوء. 1/500 تجمد الحركة، و1/30 قد تهتز معها الصورة.",
+                  "يجعل الصورة أفتح (+) أو أغمق (-).",
+                  "يضبط الألوان حسب نوع الضوء حتى لا تميل للأصفر أو الأزرق.",
+                  "الجزء الذي تقيس منه الكاميرا الإضاءة.",
+                  "M: تتحكم بكل شيء. P: تلقائي مرن. A: تختار الفتحة. S: تختار السرعة.",
+                  "طريقة التركيز: AF-S للثابت، AF-C للمتحرك، M يدوي.",
+                  "طريقة عمل الفلاش.",
+                  "مقدار الزوم، ويتغير من حلقة العدسة باليد.",
+                  "المتبقي من شحن البطارية."};
+
+              SharedPreferences prefs;
+              String camKey, camName;
+              boolean recording;
+
+              static class Prop {
+                  int code, type;
+                  long cur;
+                  boolean writable;
+                  List<Long> vals = new ArrayList<>();
+              }
+
+              protected void onCreate(Bundle b) {
+                  super.onCreate(b);
+                  prefs = getSharedPreferences("cameras", MODE_PRIVATE);
+                  LinearLayout root = (LinearLayout) ((ViewGroup) findViewById(android.R.id.content)).getChildAt(0);
+                  LinearLayout one = new LinearLayout(this), two = new LinearLayout(this);
+                  button(one, "🎥 فيديو", v -> run(this::video));
+                  button(one, "🎯 فوكس", v -> run(() -> {
+                      cmd(0x90C1, null);
+                      say(resp == 0x2001 ? "تم التركيز" : "تعذر التركيز");
+                  }));
+                  button(two, "✨ أحسن إعدادات", v -> suggest());
+                  button(two, "↩ استعادة", v -> run(this::restore));
+                  button(two, "كاميراتي", v -> history());
+                  root.addView(one, 1);
+                  root.addView(two, 2);
+                  ScaleGestureDetector zoom = new ScaleGestureDetector(this, new ScaleGestureDetector.SimpleOnScaleGestureListener() {
+                      public boolean onScale(ScaleGestureDetector s) {
+                          float z = Math.max(1, Math.min(5, liveView.getScaleX() * s.getScaleFactor()));
+                          liveView.setScaleX(z);
+                          liveView.setScaleY(z);
+                          return true;
+                      }
+                  });
+                  // the frame keeps a zoomed preview from covering the buttons
+                  int at = root.indexOfChild(liveView);
+                  ViewGroup.LayoutParams size = liveView.getLayoutParams();
+                  root.removeView(liveView);
+                  FrameLayout frame = new FrameLayout(this);
+                  frame.addView(liveView, new FrameLayout.LayoutParams(-1, size.height));
+                  root.addView(frame, at, new LinearLayout.LayoutParams(-1, -2));
+                  liveView.setOnTouchListener((v, e) -> zoom.onTouchEvent(e));
+              }
+
+              Prop prop(int code) throws Exception {
+                  byte[] d = cmd(0x1014, null, code);
+                  if (d == null) return null;
+                  ByteBuffer b = le(d);
+                  b.getShort();
+                  Prop p = new Prop();
+                  p.code = code;
+                  p.type = b.getShort();
+                  p.writable = b.get() == 1;
+                  if (p.type < 1 || p.type > 6) return null;
+                  num(b, p.type);
+                  p.cur = num(b, p.type);
+                  int form = b.get();
+                  if (form == 2) for (int n = b.getShort(); n > 0; n--) p.vals.add(num(b, p.type));
+                  if (form == 1) {
+                      long min = num(b, p.type), max = num(b, p.type), step = num(b, p.type);
+                      for (long v = min; step > 0 && v <= max && p.vals.size() < 200; v += step) p.vals.add(v);
+                  }
+                  return p;
+              }
+
+              static String fmt(int code, long v) {
+                  if (code == 0x500A && v >= 0x8010 && v <= 0x8013)
+                      return new String[]{"AF-S", "AF-C", "AF-A", "M يدوي"}[(int) v - 0x8010];
+                  return show(code, v);
+              }
+
+              boolean set(Prop p, long v) throws Exception {
+                  int size = p.type <= 2 ? 1 : p.type <= 4 ? 2 : 4;
+                  byte[] d = new byte[size];
+                  for (int k = 0; k < size; k++) d[k] = (byte) (v >> (8 * k));
+                  cmd(0x1016, d, p.code);
+                  return resp == 0x2001;
+              }
+
+              void settings() {
+                  try {
+                      List<Prop> list = new ArrayList<>();
+                      List<String> rows = new ArrayList<>();
+                      for (int k = 0; k < CODES.length; k++) {
+                          Prop p = prop(CODES[k]);
+                          if (p == null) continue;
+                          list.add(p);
+                          rows.add("ⓘ " + TITLES[k] + ":  " + fmt(p.code, p.cur));
+                      }
+                      remember(rows);
+                      runOnUiThread(() -> new AlertDialog.Builder(this).setTitle("إعدادات الكاميرا")
+                          .setItems(rows.toArray(new String[0]), (x, i) -> explain(list.get(i))).show());
+                  } catch (Exception e) { say("خطأ: " + e.getMessage()); }
+              }
+
+              void explain(Prop p) {
+                  int k = 0;
+                  while (CODES[k] != p.code) k++;
+                  String title = TITLES[k];
+                  AlertDialog.Builder a = new AlertDialog.Builder(this).setTitle(title)
+                      .setMessage(HELP[k] + "\n\nالقيمة الآن: " + fmt(p.code, p.cur)).setNegativeButton("إغلاق", null);
+                  if (p.writable && !p.vals.isEmpty()) a.setPositiveButton("تغيير", (x, w) -> pick(p, title));
+                  a.show();
+              }
+
+              void pick(Prop p, String title) {
+                  String[] t = new String[p.vals.size()];
+                  for (int i = 0; i < t.length; i++) t[i] = fmt(p.code, p.vals.get(i));
+                  new AlertDialog.Builder(this).setTitle(title).setItems(t, (x, i) -> run(() ->
+                      say(set(p, p.vals.get(i)) ? "تم التغيير: " + t[i] : "رفضت الكاميرا التغيير"))).show();
+              }
+
+              static double number(int code, long v) {
+                  if (code == 0xD100) return (double) (v >> 16) / Math.max(1, v & 0xffff);
+                  return v;
+              }
+
+              void suggest() {
+                  String[] scenes = {"داخل البيت", "خارج في الشمس", "شيء يتحرك"};
+                  // ISO, aperture x100, shutter as 1/n, white balance (2 = auto)
+                  int[][] s = {{1600, 400, 125, 2}, {100, 800, 500, 2}, {800, 400, 1000, 2}};
+                  new AlertDialog.Builder(this).setTitle("ماذا تصوّر؟").setItems(scenes, (x, i) -> run(() -> {
+                      int[] codes = {0x500F, 0x5007, 0xD100, 0x5005};
+                      long[] want = {s[i][0], s[i][1], (1L << 16) | s[i][2], s[i][3]};
+                      boolean first = !prefs.contains("backup:" + camKey);
+                      StringBuilder old = new StringBuilder();
+                      int done = 0;
+                      for (int k = 0; k < codes.length; k++) {
+                          Prop p = prop(codes[k]);
+                          if (p == null || !p.writable || p.vals.isEmpty()) continue;
+                          long best = p.vals.get(0);
+                          for (long v : p.vals)
+                              if (Math.abs(number(p.code, v) - number(p.code, want[k])) < Math.abs(number(p.code, best) - number(p.code, want[k]))) best = v;
+                          old.append(p.code).append('=').append(p.cur).append(';');
+                          if (set(p, best)) done++;
+                      }
+                      if (first && done > 0) prefs.edit().putString("backup:" + camKey, old.toString()).apply();
+                      say("تم ضبط " + done + " من 4. للتحكم الكامل ضع قرص الكاميرا على M");
+                  })).show();
+              }
+
+              void restore() throws Exception {
+                  String old = prefs.getString("backup:" + camKey, "");
+                  if (old.isEmpty()) { say("لا توجد إعدادات محفوظة للاستعادة"); return; }
+                  boolean all = true;
+                  for (String pair : old.split(";")) {
+                      String[] a = pair.split("=");
+                      Prop p = prop(Integer.parseInt(a[0]));
+                      if (p == null || !set(p, Long.parseLong(a[1]))) all = false;
+                  }
+                  if (all) prefs.edit().remove("backup:" + camKey).apply();
+                  say(all ? "رجعت إعداداتك السابقة" : "تعذر إرجاع بعض الإعدادات، تأكد من قرص الوضع");
+              }
+
+              void start(android.hardware.usb.UsbDevice d, android.hardware.usb.UsbInterface f) {
+                  super.start(d, f);
+                  if (con == null) return;
+                  recording = false;
+                  camName = d.getProductName();
+                  String serial = null;
+                  try { serial = d.getSerialNumber(); } catch (SecurityException e) { }
+                  camKey = serial != null ? serial : camName;
+                  try {
+                      List<String> rows = new ArrayList<>();
+                      for (int k = 0; k < CODES.length; k++) {
+                          Prop p = prop(CODES[k]);
+                          if (p != null) rows.add(TITLES[k] + ":  " + fmt(p.code, p.cur));
+                      }
+                      remember(rows);
+                  } catch (Exception e) { say("تعذر حفظ الإعدادات"); }
+              }
+
+              void remember(List<String> rows) {
+                  String date = new SimpleDateFormat("yyyy-MM-dd HH:mm", Locale.US).format(new Date());
+                  StringBuilder s = new StringBuilder(camName + "\nآخر اتصال: " + date);
+                  for (String r : rows) s.append('\n').append(r.replace("ⓘ ", ""));
+                  prefs.edit().putString("cam:" + camKey, s.toString()).apply();
+              }
+
+              void history() {
+                  List<String> all = new ArrayList<>(), titles = new ArrayList<>();
+                  for (Map.Entry<String, ?> e : prefs.getAll().entrySet()) {
+                      if (!e.getKey().startsWith("cam:")) continue;
+                      String s = String.valueOf(e.getValue());
+                      all.add(s);
+                      String[] lines = s.split("\n");
+                      titles.add(lines[0] + "\n" + lines[1]);
+                  }
+                  if (all.isEmpty()) { say("لم تُحفظ أي كاميرا بعد"); return; }
+                  new AlertDialog.Builder(this).setTitle("كاميراتي").setItems(titles.toArray(new String[0]),
+                      (x, i) -> new AlertDialog.Builder(this).setMessage(all.get(i)).setPositiveButton("إغلاق", null).show()).show();
+              }
+
+              void video() throws Exception {
+                  if (recording) {
+                      cmd(0x920B, null);
+                      if (resp == 0x2001) recording = false;
+                      say(recording ? "تعذر إيقاف التسجيل" : "توقف التسجيل، الفيديو في بطاقة الكاميرا");
+                      return;
+                  }
+                  if (!live) toggleLive();
+                  if (!live) return;
+                  Thread.sleep(1000);
+                  cmd(0x920A, null);
+                  recording = resp == 0x2001;
+                  say(recording ? "● يتم التسجيل، اضغط فيديو للإيقاف" : "تعذر التسجيل (رمز " + Integer.toHexString(resp) + ")");
+              }
+
+              void capture() throws java.io.IOException {
+                  if (recording) { say("أوقف الفيديو أولاً"); return; }
+                  super.capture();
+              }
+
+              void toggleLive() throws java.io.IOException {
+                  if (recording) { say("أوقف الفيديو أولاً"); return; }
+                  super.toggleLive();
+              }
+
+              void open(int h) {
+                  String n = names.get(h);
+                  if (n != null && n.toUpperCase(Locale.US).endsWith(".MOV")) say("الفيديو محفوظ في بطاقة الكاميرا: " + n);
+                  else super.open(h);
+              }
+
+              // Leaving the app ends live view, so the camera's viewfinder works again
+              protected void onStop() {
+                  super.onStop();
+                  if (live) run(() -> {
+                      if (recording) { cmd(0x920B, null); recording = false; }
+                      toggleLive();
+                  });
+              }
+          }
+          EOF
       - name: Build
         run: gradle assembleDebug --no-daemon
       - uses: actions/upload-artifact@v4
         with:
           name: NikonLink-apk
           path: app/build/outputs/apk/debug/app-debug.apk
+ 
