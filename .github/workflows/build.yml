@@ -23,7 +23,7 @@ jobs:
           android {
               namespace 'com.nikonlink'
               compileSdk 34
-              defaultConfig { applicationId 'com.nikonlink'; minSdk 29; targetSdk 34; versionCode 9; versionName '9.0' }
+              defaultConfig { applicationId 'com.nikonlink'; minSdk 29; targetSdk 34; versionCode 10; versionName '10.0' }
           }
           EOF
           cat > app/src/main/res/xml/cameras.xml <<'EOF'
@@ -81,22 +81,23 @@ jobs:
               final Map<Integer, String> names = new ConcurrentHashMap<>();
               final Set<Integer> asked = ConcurrentHashMap.newKeySet();
               final TextView[] values = new TextView[5];
+              final int[] histBins = new int[32];
 
               UsbManager usb; UsbDeviceConnection con; UsbInterface face; UsbEndpoint in, out;
-              volatile boolean alive = true, visible, ready, sessionPaused, selectionMode;
+              volatile boolean alive = true, visible, ready, sessionPaused, selectionMode, zebraEnabled, ghostEnabled;
               boolean nikon, live, recording, videoMode, autoSave;
               int tid, resp, delay, shots, every;
               long lastEvent, nextShot;
               float shotGain = 1f; double shotExposure;
-              Bitmap lastFrame;
+              Bitmap lastFrame, lastShotBitmap, zebraOverlay;
 
               FrameLayout screen;
               LinearLayout welcome, main, galleryPanel, selectionBar;
-              ImageView preview;
+              ImageView preview, ghostView, zebraView;
               TextView info, message, shutter, photoTab, videoTab, accuracyBadge, vfHint, selectionCount;
               GridView grid;
               BaseAdapter adapter;
-              View lines;
+              View lines, histView;
               Dialog popup, sheet;
               volatile boolean viewfinder;
               String camKey, camName, lastSeen;
@@ -199,6 +200,7 @@ jobs:
                           if (nikon) cmd(0x90C2, null, 0);
                           runOnUiThread(() -> {
                               preview.setImageBitmap(null);
+                              zebraView.setImageBitmap(null);
                               vfHint.setText("وضع العدسة مفعّل\nانظر من الكاميرا وصوّر بزر الغالق، وستظهر النتيجة هنا");
                               vfHint.setVisibility(View.VISIBLE);
                           });
@@ -212,6 +214,15 @@ jobs:
                   FrameLayout stage = new FrameLayout(this);
                   preview = new ImageView(this);
                   stage.addView(preview, new FrameLayout.LayoutParams(-1, -1));
+
+                  ghostView = new ImageView(this);
+                  ghostView.setAlpha(0.35f);
+                  ghostView.setVisibility(View.GONE);
+                  stage.addView(ghostView, new FrameLayout.LayoutParams(-1, -1));
+
+                  zebraView = new ImageView(this);
+                  zebraView.setVisibility(View.GONE);
+                  stage.addView(zebraView, new FrameLayout.LayoutParams(-1, -1));
 
                   vfHint = text("", 15, Color.WHITE);
                   vfHint.setBackground(shape(0xB0000000, 14));
@@ -231,7 +242,34 @@ jobs:
                   };
                   lines.setVisibility(View.GONE);
                   stage.addView(lines, new FrameLayout.LayoutParams(-1, -1));
-                  zoomable(preview, stage, null);
+
+                  histView = new View(this) {
+                      final Paint bg = new Paint(), bar = new Paint();
+                      protected void onDraw(Canvas c) {
+                          bg.setColor(0xAA000000);
+                          c.drawRoundRect(0, 0, getWidth(), getHeight(), dp(8), dp(8), bg);
+                          int max = 1;
+                          for (int v : histBins) if (v > max) max = v;
+                          bar.setColor(ACCENT);
+                          float w = getWidth() / (float) histBins.length;
+                          for (int i = 0; i < histBins.length; i++) {
+                              float h = (histBins[i] / (float) max) * (getHeight() - dp(6));
+                              c.drawRect(i * w + 1, getHeight() - h - dp(3), (i + 1) * w - 1, getHeight() - dp(3), bar);
+                          }
+                      }
+                  };
+                  FrameLayout.LayoutParams hp = new FrameLayout.LayoutParams(dp(132), dp(52), Gravity.BOTTOM | Gravity.END);
+                  hp.setMargins(dp(8), dp(8), dp(8), dp(8));
+                  stage.addView(histView, hp);
+
+                  zoomable(preview, stage, null, (nx, ny) -> {
+                      if (galleryPanel.getVisibility() == View.VISIBLE || sessionPaused || viewfinder) return;
+                      postUrgent(() -> {
+                          cmd(0x90C1, null);
+                          waitReady();
+                          say(resp == 0x2001 ? "تركيز لمس (" + Math.round(nx * 100) + "%)" : "تعذر التركيز");
+                      });
+                  });
 
                   galleryPanel = new LinearLayout(this);
                   galleryPanel.setOrientation(1);
@@ -304,7 +342,9 @@ jobs:
                   accuracyBadge = text("المعاينة: تقديرية", 12, Color.BLACK);
                   accuracyBadge.setBackground(shape(WARN, 10));
                   accuracyBadge.setPadding(dp(10), dp(4), dp(10), dp(4));
-                  stage.addView(accuracyBadge, new FrameLayout.LayoutParams(-2, -2, Gravity.BOTTOM | Gravity.START));
+                  FrameLayout.LayoutParams bp = new FrameLayout.LayoutParams(-2, -2, Gravity.BOTTOM | Gravity.START);
+                  bp.setMargins(dp(8), dp(8), dp(8), dp(8));
+                  stage.addView(accuracyBadge, bp);
 
                   message = text("", 14, Color.WHITE);
                   message.setBackground(shape(0xCC000000, 12));
@@ -349,6 +389,55 @@ jobs:
                   mode(false);
               }
 
+              interface TapListener { void onTap(float nx, float ny); }
+
+              void zoomable(ImageView v, View area, java.util.function.IntConsumer swipe, TapListener tap) {
+                  ScaleGestureDetector zoom = new ScaleGestureDetector(this, new ScaleGestureDetector.SimpleOnScaleGestureListener() {
+                      public boolean onScale(ScaleGestureDetector s) {
+                          float z = Math.max(1, Math.min(8, v.getScaleX() * s.getScaleFactor()));
+                          v.setScaleX(z); v.setScaleY(z);
+                          syncOverlays(v);
+                          if (z == 1) { v.setTranslationX(0); v.setTranslationY(0); syncOverlays(v); }
+                          return true;
+                      }
+                  });
+                  GestureDetector move = new GestureDetector(this, new GestureDetector.SimpleOnGestureListener() {
+                      public boolean onDown(MotionEvent e) { return true; }
+                      public boolean onSingleTapConfirmed(MotionEvent e) {
+                          if (tap != null && area.getWidth() > 0 && area.getHeight() > 0)
+                              tap.onTap(e.getX() / area.getWidth(), e.getY() / area.getHeight());
+                          return true;
+                      }
+                      public boolean onDoubleTap(MotionEvent e) {
+                          float z = v.getScaleX() > 1.2f ? 1f : 2.5f;
+                          v.setScaleX(z); v.setScaleY(z);
+                          v.setTranslationX(0); v.setTranslationY(0);
+                          syncOverlays(v);
+                          return true;
+                      }
+                      public boolean onScroll(MotionEvent a, MotionEvent b, float dx, float dy) {
+                          if (v.getScaleX() > 1) {
+                              v.setTranslationX(v.getTranslationX() - dx);
+                              v.setTranslationY(v.getTranslationY() - dy);
+                              syncOverlays(v);
+                          }
+                          return true;
+                      }
+                      public boolean onFling(MotionEvent a, MotionEvent b, float vx, float vy) {
+                          if (swipe != null && v.getScaleX() == 1 && Math.abs(vx) > Math.abs(vy)) swipe.accept(vx > 0 ? 1 : -1);
+                          return true;
+                      }
+                  });
+                  area.setOnTouchListener((x, e) -> { zoom.onTouchEvent(e); move.onTouchEvent(e); return true; });
+              }
+              void syncOverlays(ImageView v) {
+                  if (v != preview) return;
+                  for (ImageView ov : new ImageView[]{ghostView, zebraView}) {
+                      ov.setScaleX(v.getScaleX()); ov.setScaleY(v.getScaleY());
+                      ov.setTranslationX(v.getTranslationX()); ov.setTranslationY(v.getTranslationY());
+                  }
+              }
+
               void toggleSelect(int h) {
                   if (!selected.remove(h)) selected.add(h);
                   if (selected.isEmpty()) selectionMode = false;
@@ -372,9 +461,7 @@ jobs:
                   clearSelection();
                   post(() -> {
                       int ok = 0;
-                      for (int h : list) {
-                          if (saveQuiet(h)) ok++;
-                      }
+                      for (int h : list) if (saveQuiet(h)) ok++;
                       say("تم تنزيل " + ok + " من " + list.size());
                   });
               }
@@ -401,29 +488,6 @@ jobs:
                               say("تم حذف " + ok + " من " + list.size());
                           });
                       }).show();
-              }
-
-              void zoomable(ImageView v, View area, java.util.function.IntConsumer swipe) {
-                  ScaleGestureDetector zoom = new ScaleGestureDetector(this, new ScaleGestureDetector.SimpleOnScaleGestureListener() {
-                      public boolean onScale(ScaleGestureDetector s) {
-                          float z = Math.max(1, Math.min(8, v.getScaleX() * s.getScaleFactor()));
-                          v.setScaleX(z); v.setScaleY(z);
-                          if (z == 1) { v.setTranslationX(0); v.setTranslationY(0); }
-                          return true;
-                      }
-                  });
-                  GestureDetector move = new GestureDetector(this, new GestureDetector.SimpleOnGestureListener() {
-                      public boolean onDown(MotionEvent e) { return true; }
-                      public boolean onScroll(MotionEvent a, MotionEvent b, float dx, float dy) {
-                          if (v.getScaleX() > 1) { v.setTranslationX(v.getTranslationX() - dx); v.setTranslationY(v.getTranslationY() - dy); }
-                          return true;
-                      }
-                      public boolean onFling(MotionEvent a, MotionEvent b, float vx, float vy) {
-                          if (swipe != null && v.getScaleX() == 1 && Math.abs(vx) > Math.abs(vy)) swipe.accept(vx > 0 ? 1 : -1);
-                          return true;
-                      }
-                  });
-                  area.setOnTouchListener((x, e) -> { zoom.onTouchEvent(e); move.onTouchEvent(e); return true; });
               }
 
               void connect() {
@@ -476,6 +540,7 @@ jobs:
                       if (sheet != null) sheet.dismiss();
                       handles.clear(); thumbs.clear(); names.clear(); adapter.notifyDataSetChanged();
                       preview.setImageBitmap(null); preview.clearColorFilter();
+                      ghostView.setImageBitmap(null); zebraView.setImageBitmap(null);
                       vfHint.setVisibility(View.GONE);
                       selectionBar.setVisibility(View.GONE);
                       galleryPanel.setVisibility(View.GONE); main.setVisibility(View.GONE);
@@ -564,6 +629,7 @@ jobs:
                   sessionPaused = true;
                   runOnUiThread(() -> {
                       preview.setImageBitmap(null);
+                      zebraView.setImageBitmap(null);
                       vfHint.setText("تم تحرير الكاميرا مؤقتاً\nارفع الفلاش يدوياً من الكاميرا ثم اضغط 'استئناف المعاينة' من المزيد");
                       vfHint.setVisibility(View.VISIBLE);
                   });
@@ -585,10 +651,33 @@ jobs:
                   for (int i = 0; i < Math.min(1500, d.length - 1); i++)
                       if (d[i] == (byte) 0xFF && d[i + 1] == (byte) 0xD8) {
                           Bitmap m = BitmapFactory.decodeByteArray(d, i, d.length - i);
+                          if (m == null) return;
                           lastFrame = m;
-                          runOnUiThread(() -> { if (ready && !sessionPaused) preview.setImageBitmap(m); });
+                          updateHistogramAndZebra(m);
+                          runOnUiThread(() -> {
+                              if (ready && !sessionPaused) {
+                                  preview.setImageBitmap(m);
+                                  if (zebraEnabled && zebraOverlay != null) zebraView.setImageBitmap(zebraOverlay);
+                                  histView.invalidate();
+                              }
+                          });
                           return;
                       }
+              }
+              void updateHistogramAndZebra(Bitmap m) {
+                  Arrays.fill(histBins, 0);
+                  Bitmap s = Bitmap.createScaledBitmap(m, 64, 36, true);
+                  Bitmap z = zebraEnabled ? Bitmap.createBitmap(s.getWidth(), s.getHeight(), Bitmap.Config.ARGB_8888) : null;
+                  for (int y = 0; y < s.getHeight(); y++) {
+                      for (int x = 0; x < s.getWidth(); x++) {
+                          int c = s.getPixel(x, y);
+                          int lum = (int) (.3f * Color.red(c) + .6f * Color.green(c) + .1f * Color.blue(c));
+                          int bin = Math.min(histBins.length - 1, lum * histBins.length / 256);
+                          histBins[bin]++;
+                          if (z != null && lum >= 245) z.setPixel(x, y, 0x99FF2A55);
+                      }
+                  }
+                  zebraOverlay = z;
               }
 
               void events() throws Exception {
@@ -614,6 +703,7 @@ jobs:
                   thumb(h);
                   Bitmap shot = large(h);
                   if (shot == null) return;
+                  lastShotBitmap = shot;
                   Prop mode = prop(0x500E);
                   if (mode != null && mode.cur == 1 && lastFrame != null) {
                       shotExposure = exposure();
@@ -622,6 +712,7 @@ jobs:
                   refresh();
                   if (autoSave) save(h);
                   runOnUiThread(() -> {
+                      if (ghostEnabled) ghostView.setImageBitmap(lastShotBitmap);
                       if (viewfinder) preview.setImageBitmap(shot); else review(shot);
                   });
               }
@@ -771,6 +862,9 @@ jobs:
                       every > 0 ? "إيقاف التصوير المتتابع" : "تصوير متتابع (كل 5 ثوان)",
                       autoSave ? "الحفظ التلقائي في الهاتف: يعمل" : "الحفظ التلقائي في الهاتف: متوقف",
                       sessionPaused ? "استئناف المعاينة والربط" : "تحرير الكاميرا مؤقتاً (لفتح الفلاش)",
+                      zebraEnabled ? "إيقاف تحذير Zebra" : "تشغيل تحذير Zebra",
+                      ghostEnabled ? "إيقاف مقارنة قبل/بعد" : "تشغيل مقارنة قبل/بعد",
+                      "تعريض متدرج تلقائي (AEB 3 صور)",
                       live ? "إيقاف المعاينة (للنظر من العدسة)" : "تشغيل المعاينة"};
                   list("المزيد", items, i -> {
                       if (i < 3) post(() -> pick(CODES[i + 5], NAMES[i + 5]));
@@ -778,12 +872,53 @@ jobs:
                       else if (i == 6) { every = every > 0 ? 0 : 5; nextShot = 0; }
                       else if (i == 7) autoSave = !autoSave;
                       else if (i == 8) post(() -> { if (sessionPaused) resumeSession(); else releaseCameraForFlash(); });
+                      else if (i == 9) {
+                          zebraEnabled = !zebraEnabled;
+                          runOnUiThread(() -> {
+                              zebraView.setVisibility(zebraEnabled ? View.VISIBLE : View.GONE);
+                              if (!zebraEnabled) zebraView.setImageBitmap(null);
+                          });
+                          say(zebraEnabled ? "تم تفعيل Zebra" : "تم إيقاف Zebra");
+                      } else if (i == 10) {
+                          ghostEnabled = !ghostEnabled;
+                          runOnUiThread(() -> {
+                              if (ghostEnabled && lastShotBitmap != null) {
+                                  ghostView.setImageBitmap(lastShotBitmap);
+                                  ghostView.setVisibility(View.VISIBLE);
+                              } else {
+                                  ghostView.setVisibility(View.GONE);
+                              }
+                          });
+                          say(ghostEnabled ? "تم تفعيل مقارنة قبل/بعد" : "تم إيقاف المقارنة");
+                      } else if (i == 11) postUrgent(this::aeb);
                       else post(() -> {
                           sessionPaused = false;
                           runOnUiThread(() -> vfHint.setVisibility(View.GONE));
                           if (live) { liveOff(); runOnUiThread(() -> preview.setImageBitmap(null)); } else liveOn();
                       });
                   });
+              }
+
+              void aeb() throws Exception {
+                  if (recording || sessionPaused) { say("أوقف الجلسة/التسجيل أولاً"); return; }
+                  Prop ev = prop(0x5010);
+                  if (ev == null || !ev.writable || ev.vals.isEmpty()) { say("AEB غير متاح في وضع الكاميرا الحالي"); return; }
+                  long orig = ev.cur;
+                  long[] targets = {-1000L, 0L, 1000L};
+                  say("بدء AEB (3 صور)...");
+                  for (long t : targets) {
+                      long best = ev.vals.get(0), diff = Long.MAX_VALUE;
+                      for (long v : ev.vals) {
+                          long d = Math.abs(v - t);
+                          if (d < diff) { diff = d; best = v; }
+                      }
+                      set(ev, best);
+                      capture();
+                      Thread.sleep(250);
+                  }
+                  set(ev, orig);
+                  refresh();
+                  say("اكتمل AEB");
               }
 
               void scene(int s) throws Exception {
@@ -980,7 +1115,7 @@ jobs:
                   zoomable(v, area, step -> {
                       at[0] = Math.max(0, Math.min(handles.size() - 1, at[0] + step));
                       load.run();
-                  });
+                  }, null);
                   LinearLayout bar = new LinearLayout(this);
                   button(bar, "حفظ في الهاتف", () -> { int h = handles.get(at[0]); post(() -> save(h)); });
                   button(bar, "حذف", () -> {
