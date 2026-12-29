@@ -23,7 +23,7 @@ jobs:
           android {
               namespace 'com.nikonlink'
               compileSdk 34
-              defaultConfig { applicationId 'com.nikonlink'; minSdk 29; targetSdk 34; versionCode 8; versionName '8.0' }
+              defaultConfig { applicationId 'com.nikonlink'; minSdk 29; targetSdk 34; versionCode 9; versionName '9.0' }
           }
           EOF
           cat > app/src/main/res/xml/cameras.xml <<'EOF'
@@ -76,13 +76,14 @@ jobs:
               final LinkedBlockingDeque<Job> jobs = new LinkedBlockingDeque<>();
               final LinkedBlockingDeque<Integer> wanted = new LinkedBlockingDeque<>();
               final List<Integer> handles = new ArrayList<>();
+              final Set<Integer> selected = Collections.synchronizedSet(new LinkedHashSet<>());
               final Map<Integer, Bitmap> thumbs = new ConcurrentHashMap<>();
               final Map<Integer, String> names = new ConcurrentHashMap<>();
               final Set<Integer> asked = ConcurrentHashMap.newKeySet();
               final TextView[] values = new TextView[5];
 
               UsbManager usb; UsbDeviceConnection con; UsbInterface face; UsbEndpoint in, out;
-              volatile boolean alive = true, visible, ready, sessionPaused;
+              volatile boolean alive = true, visible, ready, sessionPaused, selectionMode;
               boolean nikon, live, recording, videoMode, autoSave;
               int tid, resp, delay, shots, every;
               long lastEvent, nextShot;
@@ -90,9 +91,9 @@ jobs:
               Bitmap lastFrame;
 
               FrameLayout screen;
-              LinearLayout welcome, main;
+              LinearLayout welcome, main, galleryPanel, selectionBar;
               ImageView preview;
-              TextView info, message, shutter, photoTab, videoTab, accuracyBadge, vfHint;
+              TextView info, message, shutter, photoTab, videoTab, accuracyBadge, vfHint, selectionCount;
               GridView grid;
               BaseAdapter adapter;
               View lines;
@@ -232,26 +233,73 @@ jobs:
                   stage.addView(lines, new FrameLayout.LayoutParams(-1, -1));
                   zoomable(preview, stage, null);
 
+                  galleryPanel = new LinearLayout(this);
+                  galleryPanel.setOrientation(1);
+                  galleryPanel.setBackgroundColor(Color.BLACK);
+                  galleryPanel.setVisibility(View.GONE);
+
+                  selectionBar = new LinearLayout(this);
+                  selectionBar.setGravity(Gravity.CENTER_VERTICAL);
+                  selectionBar.setPadding(dp(4), dp(4), dp(4), dp(4));
+                  selectionBar.setVisibility(View.GONE);
+                  selectionCount = text("0 محدد", 13, ACCENT);
+                  selectionCount.setPadding(dp(8), 0, dp(8), 0);
+                  selectionBar.addView(selectionCount);
+                  button(selectionBar, "تنزيل", this::downloadSelected);
+                  button(selectionBar, "حذف", this::confirmDeleteSelected).setTextColor(RED);
+                  button(selectionBar, "إلغاء", this::clearSelection);
+                  galleryPanel.addView(selectionBar);
+
                   grid = new GridView(this);
-                  grid.setNumColumns(3); grid.setBackgroundColor(Color.BLACK); grid.setVisibility(View.GONE);
+                  grid.setNumColumns(3); grid.setBackgroundColor(Color.BLACK);
                   adapter = new BaseAdapter() {
                       public int getCount() { return handles.size(); }
                       public Object getItem(int p) { return handles.get(p); }
                       public long getItemId(int p) { return p; }
                       public View getView(int p, View old, ViewGroup g) {
-                          ImageView v = old != null ? (ImageView) old : new ImageView(UI.this);
-                          v.setLayoutParams(new AbsListView.LayoutParams(-1, dp(110)));
-                          v.setScaleType(ImageView.ScaleType.CENTER_CROP);
-                          v.setPadding(dp(1), dp(1), dp(1), dp(1));
+                          FrameLayout cell;
+                          ImageView v;
+                          TextView mark;
+                          if (old instanceof FrameLayout) {
+                              cell = (FrameLayout) old;
+                              v = (ImageView) cell.getChildAt(0);
+                              mark = (TextView) cell.getChildAt(1);
+                          } else {
+                              cell = new FrameLayout(UI.this);
+                              cell.setLayoutParams(new AbsListView.LayoutParams(-1, dp(110)));
+                              cell.setPadding(dp(1), dp(1), dp(1), dp(1));
+                              v = new ImageView(UI.this);
+                              v.setScaleType(ImageView.ScaleType.CENTER_CROP);
+                              cell.addView(v, new FrameLayout.LayoutParams(-1, -1));
+                              mark = text("✓", 14, Color.BLACK);
+                              mark.setBackground(shape(ACCENT, 12));
+                              FrameLayout.LayoutParams mp = new FrameLayout.LayoutParams(dp(24), dp(24), Gravity.TOP | Gravity.END);
+                              mp.setMargins(dp(4), dp(4), dp(4), dp(4));
+                              cell.addView(mark, mp);
+                          }
                           int h = handles.get(p);
                           v.setImageBitmap(thumbs.get(h));
+                          boolean isSel = selected.contains(h);
+                          v.setColorFilter(isSel ? new PorterDuffColorFilter(0x70000000, PorterDuff.Mode.SRC_ATOP) : null);
+                          mark.setVisibility(isSel ? View.VISIBLE : View.GONE);
                           if (!thumbs.containsKey(h) && asked.add(h)) wanted.addFirst(h);
-                          return v;
+                          return cell;
                       }
                   };
                   grid.setAdapter(adapter);
-                  grid.setOnItemClickListener((a, v, p, id) -> viewer(p));
-                  stage.addView(grid, new FrameLayout.LayoutParams(-1, -1));
+                  grid.setOnItemClickListener((a, v, p, id) -> {
+                      int h = handles.get(p);
+                      if (selectionMode) toggleSelect(h);
+                      else viewer(p);
+                  });
+                  grid.setOnItemLongClickListener((a, v, p, id) -> {
+                      int h = handles.get(p);
+                      selectionMode = true;
+                      toggleSelect(h);
+                      return true;
+                  });
+                  galleryPanel.addView(grid, new LinearLayout.LayoutParams(-1, 0, 1));
+                  stage.addView(galleryPanel, new FrameLayout.LayoutParams(-1, -1));
 
                   accuracyBadge = text("المعاينة: تقديرية", 12, Color.BLACK);
                   accuracyBadge.setBackground(shape(WARN, 10));
@@ -279,7 +327,11 @@ jobs:
 
                   LinearLayout bottom = new LinearLayout(this);
                   bottom.setGravity(Gravity.CENTER_VERTICAL);
-                  button(bottom, "الصور", () -> grid.setVisibility(grid.getVisibility() == View.GONE ? View.VISIBLE : View.GONE));
+                  button(bottom, "الصور", () -> {
+                      boolean open = galleryPanel.getVisibility() != View.VISIBLE;
+                      galleryPanel.setVisibility(open ? View.VISIBLE : View.GONE);
+                      if (!open) clearSelection();
+                  });
                   shutter = new TextView(this);
                   shutter.setOnClickListener(v -> press());
                   LinearLayout.LayoutParams round = new LinearLayout.LayoutParams(dp(76), dp(76));
@@ -295,6 +347,60 @@ jobs:
                   screen.addView(welcome, new FrameLayout.LayoutParams(-1, -1));
                   setContentView(screen);
                   mode(false);
+              }
+
+              void toggleSelect(int h) {
+                  if (!selected.remove(h)) selected.add(h);
+                  if (selected.isEmpty()) selectionMode = false;
+                  updateSelectionUI();
+              }
+              void clearSelection() {
+                  selectionMode = false;
+                  selected.clear();
+                  updateSelectionUI();
+              }
+              void updateSelectionUI() {
+                  runOnUiThread(() -> {
+                      selectionBar.setVisibility(selectionMode && !selected.isEmpty() ? View.VISIBLE : View.GONE);
+                      selectionCount.setText(selected.size() + " محدد");
+                      adapter.notifyDataSetChanged();
+                  });
+              }
+              void downloadSelected() {
+                  List<Integer> list = new ArrayList<>(selected);
+                  if (list.isEmpty()) return;
+                  clearSelection();
+                  post(() -> {
+                      int ok = 0;
+                      for (int h : list) {
+                          if (saveQuiet(h)) ok++;
+                      }
+                      say("تم تنزيل " + ok + " من " + list.size());
+                  });
+              }
+              void confirmDeleteSelected() {
+                  List<Integer> list = new ArrayList<>(selected);
+                  if (list.isEmpty()) return;
+                  new AlertDialog.Builder(this)
+                      .setMessage("حذف " + list.size() + " ملفاً من بطاقة الكاميرا نهائياً؟")
+                      .setNegativeButton("إلغاء", null)
+                      .setPositiveButton("حذف", (x, w) -> {
+                          clearSelection();
+                          post(() -> {
+                              int ok = 0;
+                              List<Integer> removed = new ArrayList<>();
+                              for (int h : list) {
+                                  cmd(0x100B, null, h, 0);
+                                  if (resp == 0x2001) { ok++; removed.add(h); }
+                              }
+                              runOnUiThread(() -> {
+                                  handles.removeAll(removed);
+                                  for (int h : removed) { thumbs.remove(h); names.remove(h); }
+                                  adapter.notifyDataSetChanged();
+                              });
+                              say("تم حذف " + ok + " من " + list.size());
+                          });
+                      }).show();
               }
 
               void zoomable(ImageView v, View area, java.util.function.IntConsumer swipe) {
@@ -362,16 +468,17 @@ jobs:
 
               void drop() {
                   if (con == null) return;
-                  ready = false; live = false; recording = false; sessionPaused = false; every = 0; shotExposure = 0;
+                  ready = false; live = false; recording = false; sessionPaused = false; selectionMode = false; every = 0; shotExposure = 0;
                   con.close(); con = null;
-                  jobs.clear(); wanted.clear(); asked.clear();
+                  jobs.clear(); wanted.clear(); asked.clear(); selected.clear();
                   runOnUiThread(() -> {
                       if (popup != null) popup.dismiss();
                       if (sheet != null) sheet.dismiss();
                       handles.clear(); thumbs.clear(); names.clear(); adapter.notifyDataSetChanged();
                       preview.setImageBitmap(null); preview.clearColorFilter();
                       vfHint.setVisibility(View.GONE);
-                      grid.setVisibility(View.GONE); main.setVisibility(View.GONE);
+                      selectionBar.setVisibility(View.GONE);
+                      galleryPanel.setVisibility(View.GONE); main.setVisibility(View.GONE);
                       welcome.setVisibility(View.VISIBLE);
                       info.setText("تم فصل الكاميرا\nوصّلها من جديد للمتابعة");
                       paintShutter();
@@ -789,7 +896,8 @@ jobs:
                   shutter.setBackground(g);
               }
               void press() {
-                  grid.setVisibility(View.GONE);
+                  galleryPanel.setVisibility(View.GONE);
+                  clearSelection();
                   if (sessionPaused) { say("استأنف الربط أولاً من المزيد"); return; }
                   if (videoMode) {
                       if (viewfinder) say("اضغط زر العدسة أولاً لإيقافه ثم سجّل");
@@ -898,20 +1006,32 @@ jobs:
                   load.run();
               }
 
+              boolean saveQuiet(int h) {
+                  try {
+                      if (!names.containsKey(h)) thumb(h);
+                      byte[] d = cmd(0x1009, null, h);
+                      String name = names.get(h);
+                      if (d == null || name == null) return false;
+                      ContentValues c = new ContentValues();
+                      c.put(MediaStore.MediaColumns.DISPLAY_NAME, name);
+                      c.put(MediaStore.MediaColumns.MIME_TYPE, name.toLowerCase(Locale.US).endsWith(".jpg") ? "image/jpeg" : "application/octet-stream");
+                      c.put(MediaStore.MediaColumns.RELATIVE_PATH, "Download/NikonLink");
+                      Uri u = getContentResolver().insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, c);
+                      if (u == null) return false;
+                      try (OutputStream o = getContentResolver().openOutputStream(u)) {
+                          if (o == null) return false;
+                          o.write(d);
+                      }
+                      return true;
+                  } catch (Exception e) {
+                      return false;
+                  }
+              }
+
               void save(int h) throws Exception {
-                  if (!names.containsKey(h)) thumb(h);
                   say("جاري الحفظ...");
-                  byte[] d = cmd(0x1009, null, h);
-                  String name = names.get(h);
-                  if (d == null || name == null) { say("تعذر الحفظ"); return; }
-                  ContentValues c = new ContentValues();
-                  c.put(MediaStore.MediaColumns.DISPLAY_NAME, name);
-                  c.put(MediaStore.MediaColumns.MIME_TYPE, name.toLowerCase(Locale.US).endsWith(".jpg") ? "image/jpeg" : "application/octet-stream");
-                  c.put(MediaStore.MediaColumns.RELATIVE_PATH, "Download/NikonLink");
-                  Uri u = getContentResolver().insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, c);
-                  try (OutputStream o = getContentResolver().openOutputStream(u)) { o.write(d); }
-                  catch (IOException e) { say("تعذر الحفظ في الهاتف"); return; }
-                  say("تم الحفظ في Download/NikonLink");
+                  if (saveQuiet(h)) say("تم الحفظ في Download/NikonLink");
+                  else say("تعذر الحفظ في الهاتف");
               }
 
               protected void onStart() {
@@ -938,4 +1058,3 @@ jobs:
         with:
           name: NikonLink-apk
           path: app/build/outputs/apk/debug/app-debug.apk
- 
