@@ -23,7 +23,7 @@ jobs:
           android {
               namespace 'com.nikonlink'
               compileSdk 34
-              defaultConfig { applicationId 'com.nikonlink'; minSdk 29; targetSdk 34; versionCode 6; versionName '6.0' }
+              defaultConfig { applicationId 'com.nikonlink'; minSdk 29; targetSdk 34; versionCode 7; versionName '7.0' }
           }
           EOF
           cat > app/src/main/res/xml/cameras.xml <<'EOF'
@@ -96,7 +96,9 @@ jobs:
               GridView grid;
               BaseAdapter adapter;
               View lines;
-              Dialog popup;
+              Dialog popup, sheet;
+              volatile boolean viewfinder;
+              String camKey, camName, lastSeen;
 
               final BroadcastReceiver receiver = new BroadcastReceiver() {
                   public void onReceive(Context c, Intent i) {
@@ -127,6 +129,7 @@ jobs:
               }
               void say(String s) {
                   runOnUiThread(() -> {
+                      if (sheet != null && sheet.isShowing()) Toast.makeText(this, s, Toast.LENGTH_SHORT).show();
                       message.setText(s); message.setVisibility(View.VISIBLE);
                       message.removeCallbacks(hide); message.postDelayed(hide, 3000);
                   });
@@ -178,7 +181,22 @@ jobs:
                       timer.setText(delay == 0 ? "مؤقت: لا" : "مؤقت: " + delay + "ث");
                   });
                   button(top, "شبكة", () -> lines.setVisibility(lines.getVisibility() == View.GONE ? View.VISIBLE : View.GONE));
-                  button(top, "المزيد ⋮", this::more);
+                  TextView eye = button(top, "العدسة: لا", () -> {});
+                  eye.setOnClickListener(v -> {
+                      if (recording) { say("أوقف الفيديو أولاً"); return; }
+                      viewfinder = !viewfinder;
+                      eye.setText(viewfinder ? "العدسة: نعم" : "العدسة: لا");
+                      post(() -> {
+                          if (!viewfinder) { liveOn(); return; }
+                          liveOff();
+                          if (nikon) cmd(0x90C2, null, 0);
+                          runOnUiThread(() -> preview.setImageBitmap(null));
+                          refresh();
+                          say("انظر من العدسة وصوّر بزر الكاميرا، وستظهر الصورة هنا");
+                      });
+                  });
+                  button(top, "الإعدادات", () -> post(this::settings));
+                  button(top, "المزيد", this::more);
                   main.addView(top);
 
                   FrameLayout stage = new FrameLayout(this);
@@ -315,6 +333,7 @@ jobs:
                       handles.clear(); handles.addAll(all); adapter.notifyDataSetChanged();
                       welcome.setVisibility(View.GONE); main.setVisibility(View.VISIBLE);
                   });
+                  remember(d);
                   refresh();
                   if (visible) liveOn();
               }
@@ -327,6 +346,7 @@ jobs:
                   jobs.clear(); wanted.clear(); asked.clear();
                   runOnUiThread(() -> {
                       if (popup != null) popup.dismiss();
+                      if (sheet != null) sheet.dismiss();
                       handles.clear(); thumbs.clear(); names.clear(); adapter.notifyDataSetChanged();
                       preview.setImageBitmap(null); preview.clearColorFilter();
                       grid.setVisibility(View.GONE); main.setVisibility(View.GONE);
@@ -397,7 +417,7 @@ jobs:
                   }
               }
               void liveOn() throws Exception {
-                  if (!nikon || live || con == null) return;
+                  if (!nikon || live || con == null || viewfinder) return;
                   cmd(0x9201, null);
                   live = resp == 0x2001 || resp == 0x2019;
                   if (live) waitReady(); else say("تعذرت المعاينة، رمز " + Integer.toHexString(resp));
@@ -451,7 +471,9 @@ jobs:
                   }
                   refresh();
                   if (autoSave) save(h);
-                  runOnUiThread(() -> review(shot));
+                  runOnUiThread(() -> {
+                      if (viewfinder) preview.setImageBitmap(shot); else review(shot);
+                  });
               }
 
               void review(Bitmap m) {
@@ -538,6 +560,7 @@ jobs:
                   if (code == 0x500A && v >= 0x8010 && v <= 0x8013) return new String[]{"AF-S", "AF-C", "AF-A", "يدوي"}[(int) v - 0x8010];
                   String[] n = null;
                   if (code == 0x5005) n = new String[]{"", "يدوي", "Auto", "", "نهار", "فلورسنت", "تنجستن", "فلاش"};
+                  if (code == 0x500C) n = new String[]{"", "تلقائي", "مطفأ", "دائماً", "تلقائي + عين حمراء", "عين حمراء"};
                   if (code == 0x500B) n = new String[]{"", "متوسط", "مركزي", "مصفوفة", "نقطي"};
                   if (code == 0x500E) n = new String[]{"", "M", "P", "A", "S"};
                   return n != null && v >= 0 && v < n.length ? n[(int) v] : String.valueOf(v);
@@ -551,7 +574,7 @@ jobs:
                       s[i] = NAMES[i] + "\n" + (p == null ? "-" : fmt(p.code, p.cur));
                   }
                   Prop mode = prop(0x500E);
-                  double now = shotExposure > 0 && mode != null && mode.cur == 1 ? exposure() : 0;
+                  double now = !viewfinder && shotExposure > 0 && mode != null && mode.cur == 1 ? exposure() : 0;
                   float g = now > 0 ? (float) (shotGain * Math.pow(now / shotExposure, 1 / 2.2)) : 1;
                   runOnUiThread(() -> {
                       for (int i = 0; i < s.length; i++) values[i].setText(s[i]);
@@ -579,6 +602,7 @@ jobs:
                   runOnUiThread(() -> list(title, t, i -> post(() -> {
                       if (!set(p, p.vals.get(i))) say("رفضت الكاميرا التغيير");
                       refresh();
+                      if (sheet != null && sheet.isShowing()) settings();
                   })));
               }
 
@@ -614,6 +638,87 @@ jobs:
                   say("تم الضبط");
               }
 
+              // keeps the settings from the first connection until the user saves new ones
+              void remember(UsbDevice d) throws Exception {
+                  camName = d.getProductName();
+                  String serial = null;
+                  try { serial = d.getSerialNumber(); } catch (SecurityException e) { }
+                  camKey = serial != null ? serial : camName;
+                  SharedPreferences s = getSharedPreferences("cameras", MODE_PRIVATE);
+                  lastSeen = s.getString("seen:" + camKey, "أول مرة");
+                  String now = new java.text.SimpleDateFormat("yyyy-MM-dd HH:mm", Locale.US).format(new Date());
+                  s.edit().putString("seen:" + camKey, now).apply();
+                  if (!s.contains("set:" + camKey)) store();
+              }
+              void store() throws Exception {
+                  StringBuilder b = new StringBuilder();
+                  for (int code : CODES) {
+                      Prop p = prop(code);
+                      if (p != null && p.writable) b.append(code).append('=').append(p.cur).append(';');
+                  }
+                  getSharedPreferences("cameras", MODE_PRIVATE).edit().putString("set:" + camKey, b.toString()).apply();
+              }
+              void restore() throws Exception {
+                  String old = getSharedPreferences("cameras", MODE_PRIVATE).getString("set:" + camKey, "");
+                  int failed = 0;
+                  for (String pair : old.split(";")) {
+                      String[] a = pair.split("=");
+                      if (a.length < 2) continue;
+                      Prop p = prop(Integer.parseInt(a[0]));
+                      long v = Long.parseLong(a[1]);
+                      if (p == null || p.cur != v && !set(p, v)) failed++;
+                  }
+                  refresh();
+                  settings();
+                  say(failed == 0 ? "رجعت إعداداتك المحفوظة" : "تعذر إرجاع " + failed + "، تأكد من قرص الوضع");
+              }
+
+              void settings() throws Exception {
+                  String[] help = {"الأكبر أفتح وتشويشه أكثر", "الرقم الأصغر يعني ضوءاً أكثر", "الأسرع يجمّد الحركة",
+                      "تفتيح أو تغميق الصورة", "لون الضوء", "من أين تقيس الكاميرا الضوء", "طريقة التركيز",
+                      "ارفع الفلاش أولاً بزره في الكاميرا", "يتغير من قرص الكاميرا"};
+                  List<Prop> props = new ArrayList<>();
+                  for (int code : CODES) props.add(prop(code));
+                  runOnUiThread(() -> {
+                      if (!ready) return;
+                      if (sheet != null) sheet.dismiss();
+                      LinearLayout box = new LinearLayout(this);
+                      box.setOrientation(1);
+                      box.setLayoutDirection(View.LAYOUT_DIRECTION_RTL);
+                      box.setPadding(dp(14), dp(14), dp(14), dp(14));
+                      box.addView(text(camName, 22, ACCENT));
+                      box.addView(text("آخر اتصال: " + lastSeen, 13, MUTED));
+                      for (int i = 0; i < CODES.length; i++) {
+                          Prop p = props.get(i);
+                          if (p == null) continue;
+                          int k = i;
+                          LinearLayout row = new LinearLayout(this);
+                          row.setBackground(shape(CARD, 14));
+                          row.setPadding(dp(14), dp(10), dp(14), dp(10));
+                          row.setGravity(Gravity.CENTER_VERTICAL);
+                          TextView name = text(NAMES[i] + "\n" + help[i], 14, Color.WHITE);
+                          name.setGravity(Gravity.START);
+                          row.addView(name, new LinearLayout.LayoutParams(0, -2, 1));
+                          row.addView(text(fmt(p.code, p.cur), 18, p.writable ? ACCENT : MUTED));
+                          row.setOnClickListener(v -> post(() -> pick(CODES[k], NAMES[k])));
+                          LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(-1, -2);
+                          lp.topMargin = dp(8);
+                          box.addView(row, lp);
+                      }
+                      LinearLayout bar = new LinearLayout(this);
+                      button(bar, "استعادة إعداداتي", () -> post(this::restore));
+                      button(bar, "احفظ الحالية", () -> post(() -> { store(); say("تم الحفظ"); }));
+                      button(bar, "إغلاق", () -> sheet.dismiss());
+                      box.addView(bar);
+                      ScrollView scroll = new ScrollView(this);
+                      scroll.setBackgroundColor(Color.BLACK);
+                      scroll.addView(box);
+                      sheet = new Dialog(this, android.R.style.Theme_Black_NoTitleBar_Fullscreen);
+                      sheet.setContentView(scroll);
+                      sheet.show();
+                  });
+              }
+
               void mode(boolean video) {
                   if (recording) return;
                   videoMode = video;
@@ -628,7 +733,10 @@ jobs:
               }
               void press() {
                   grid.setVisibility(View.GONE);
-                  if (videoMode) post(this::video);
+                  if (videoMode) {
+                      if (viewfinder) say("اضغط زر العدسة أولاً لإيقافه ثم سجّل");
+                      else post(this::video);
+                  }
                   else if (delay == 0) post(this::capture);
                   else {
                       say("التصوير بعد " + delay + " ثوان");
