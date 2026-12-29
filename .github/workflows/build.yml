@@ -2,49 +2,35 @@ name: Build APK
 on:
   push:
   workflow_dispatch:
-
 jobs:
   build:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/setup-java@v4
-        with:
-          distribution: temurin
-          java-version: '17'
+        with: { distribution: temurin, java-version: '17' }
       - uses: gradle/actions/setup-gradle@v4
-        with:
-          gradle-version: '8.7'
+        with: { gradle-version: '8.7' }
       - name: Create project
         run: |
           mkdir -p app/src/main/java/com/nikonlink
-
           cat > settings.gradle <<'EOF'
           pluginManagement { repositories { google(); mavenCentral(); gradlePluginPortal() } }
           dependencyResolutionManagement { repositories { google(); mavenCentral() } }
           include ':app'
           EOF
-
           cat > app/build.gradle <<'EOF'
           plugins { id 'com.android.application' version '8.5.2' }
           android {
               namespace 'com.nikonlink'
               compileSdk 34
-              defaultConfig {
-                  applicationId 'com.nikonlink'
-                  minSdk 29
-                  targetSdk 34
-                  versionCode 1
-                  versionName '1.0'
-              }
+              defaultConfig { applicationId 'com.nikonlink'; minSdk 29; targetSdk 34; versionCode 2; versionName '2.0' }
           }
           EOF
-
           cat > app/src/main/AndroidManifest.xml <<'EOF'
           <manifest xmlns:android="http://schemas.android.com/apk/res/android">
               <uses-feature android:name="android.hardware.usb.host" />
               <application android:label="NikonLink" android:theme="@android:style/Theme.DeviceDefault">
-                  <activity android:name=".MainActivity" android:exported="true"
-                      android:configChanges="orientation|screenSize|keyboardHidden">
+                  <activity android:name=".Main" android:exported="true" android:configChanges="orientation|screenSize|keyboardHidden">
                       <intent-filter>
                           <action android:name="android.intent.action.MAIN" />
                           <category android:name="android.intent.category.LAUNCHER" />
@@ -53,166 +39,360 @@ jobs:
               </application>
           </manifest>
           EOF
-
-          cat > app/src/main/java/com/nikonlink/MainActivity.java <<'EOF'
+          cat > app/src/main/java/com/nikonlink/Main.java <<'EOF'
           package com.nikonlink;
 
           import android.app.*;
           import android.content.*;
           import android.graphics.*;
           import android.hardware.usb.*;
-          import android.mtp.*;
           import android.net.Uri;
           import android.os.*;
           import android.provider.MediaStore;
           import android.view.*;
           import android.widget.*;
+          import java.io.*;
+          import java.nio.*;
           import java.util.*;
           import java.util.concurrent.*;
 
-          public class MainActivity extends Activity {
+          public class Main extends Activity {
               static final String PERM = "com.nikonlink.USB";
-              final ExecutorService io = Executors.newSingleThreadExecutor();
-              final List<MtpObjectInfo> photos = new ArrayList<>();
-              final Map<Integer, Bitmap> thumbs = new HashMap<>();
-              UsbManager usb;
-              MtpDevice camera;
-              TextView status;
-              BaseAdapter adapter;
+              final ScheduledExecutorService io = Executors.newSingleThreadScheduledExecutor();
+              final List<Integer> handles = new ArrayList<>();
+              final Map<Integer, Bitmap> thumbs = new ConcurrentHashMap<>();
+              final Map<Integer, String> names = new ConcurrentHashMap<>();
+              final Set<Integer> known = new HashSet<>();
+              UsbManager usb; UsbDeviceConnection con; UsbEndpoint in, out;
+              int tid, resp, ticks; boolean nikon; volatile boolean live;
+              TextView status; ImageView liveView; GridView grid; BaseAdapter adapter;
 
               final BroadcastReceiver receiver = new BroadcastReceiver() {
-                  public void onReceive(Context c, Intent i) {
-                      if (i.getBooleanExtra(UsbManager.EXTRA_PERMISSION_GRANTED, false)) connect();
-                      else status.setText("لم يتم منح إذن USB");
-                  }
+                  public void onReceive(Context c, Intent i) { connect(); }
               };
 
               protected void onCreate(Bundle b) {
                   super.onCreate(b);
+                  getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
                   usb = (UsbManager) getSystemService(USB_SERVICE);
-                  LinearLayout root = new LinearLayout(this);
-                  root.setOrientation(LinearLayout.VERTICAL);
-                  Button btn = new Button(this);
-                  btn.setText("اتصال / تحديث");
-                  btn.setOnClickListener(v -> connect());
-                  status = new TextView(this);
-                  status.setPadding(24, 16, 24, 16);
+                  LinearLayout root = new LinearLayout(this); root.setOrientation(1);
+                  LinearLayout bar = new LinearLayout(this);
+                  button(bar, "اتصال", v -> connect());
+                  button(bar, "📷 تصوير", v -> run(this::capture));
+                  button(bar, "معاينة حية", v -> run(this::toggleLive));
+                  button(bar, "الإعدادات", v -> run(this::settings));
+                  status = new TextView(this); status.setPadding(24, 12, 24, 12);
                   status.setText("وصّل الكاميرا وشغّلها ثم اضغط اتصال");
-                  ListView list = new ListView(this);
+                  liveView = new ImageView(this); liveView.setVisibility(View.GONE);
+                  grid = new GridView(this); grid.setNumColumns(3);
                   adapter = new BaseAdapter() {
-                      public int getCount() { return photos.size(); }
-                      public Object getItem(int p) { return photos.get(p); }
+                      public int getCount() { return handles.size(); }
+                      public Object getItem(int p) { return handles.get(p); }
                       public long getItemId(int p) { return p; }
-                      public View getView(int p, View old, ViewGroup parent) {
-                          MtpObjectInfo info = photos.get(p);
-                          LinearLayout row = new LinearLayout(MainActivity.this);
-                          row.setGravity(Gravity.CENTER_VERTICAL);
-                          row.setPadding(16, 12, 16, 12);
-                          ImageView img = new ImageView(MainActivity.this);
-                          img.setImageBitmap(thumbs.get(info.getObjectHandle()));
-                          row.addView(img, new LinearLayout.LayoutParams(320, 214));
-                          TextView name = new TextView(MainActivity.this);
-                          name.setText(info.getName() + "\nاضغط للتنزيل");
-                          name.setPadding(24, 0, 24, 0);
-                          row.addView(name);
-                          return row;
+                      public View getView(int p, View old, ViewGroup g) {
+                          ImageView v = old != null ? (ImageView) old : new ImageView(Main.this);
+                          v.setLayoutParams(new AbsListView.LayoutParams(-1, 300));
+                          v.setScaleType(ImageView.ScaleType.CENTER_CROP);
+                          v.setPadding(3, 3, 3, 3);
+                          v.setImageBitmap(thumbs.get(handles.get(p)));
+                          return v;
                       }
                   };
-                  list.setAdapter(adapter);
-                  list.setOnItemClickListener((a, v, p, id) -> download(photos.get(p)));
-                  root.addView(btn);
-                  root.addView(status);
-                  root.addView(list);
+                  grid.setAdapter(adapter);
+                  grid.setOnItemClickListener((a, v, p, id) -> open(handles.get(p)));
+                  root.addView(bar); root.addView(status);
+                  root.addView(liveView, new LinearLayout.LayoutParams(-1, 700));
+                  root.addView(grid);
                   setContentView(root);
                   IntentFilter f = new IntentFilter(PERM);
-                  if (Build.VERSION.SDK_INT >= 33) registerReceiver(receiver, f, Context.RECEIVER_NOT_EXPORTED);
+                  f.addAction(UsbManager.ACTION_USB_DEVICE_ATTACHED);
+                  if (Build.VERSION.SDK_INT >= 33) registerReceiver(receiver, f, Context.RECEIVER_EXPORTED);
                   else registerReceiver(receiver, f);
+                  io.scheduleWithFixedDelay(this::tick, 1, 100, TimeUnit.MILLISECONDS);
               }
+
+              void button(LinearLayout bar, String t, View.OnClickListener l) {
+                  Button x = new Button(this); x.setText(t); x.setOnClickListener(l);
+                  bar.addView(x, new LinearLayout.LayoutParams(0, -2, 1));
+              }
+              interface Job { void go() throws Exception; }
+              void run(Job j) {
+                  io.execute(() -> { try {
+                      if (con == null) say("اضغط اتصال أولاً"); else j.go();
+                  } catch (Exception e) { say("خطأ: " + e.getMessage()); } });
+              }
+              void say(String s) { runOnUiThread(() -> status.setText(s)); }
 
               void connect() {
-                  for (UsbDevice d : usb.getDeviceList().values()) {
-                      if (d.getVendorId() != 0x04B0) continue; // Nikon
-                      if (!usb.hasPermission(d)) {
-                          Intent i = new Intent(PERM).setPackage(getPackageName());
-                          int flags = Build.VERSION.SDK_INT >= 31 ? PendingIntent.FLAG_MUTABLE : 0;
-                          usb.requestPermission(d, PendingIntent.getBroadcast(this, 0, i, flags));
+                  for (UsbDevice d : usb.getDeviceList().values())
+                      for (int i = 0; i < d.getInterfaceCount(); i++) {
+                          UsbInterface f = d.getInterface(i);
+                          if (f.getInterfaceClass() != 6) continue;
+                          if (!usb.hasPermission(d)) {
+                              usb.requestPermission(d, PendingIntent.getBroadcast(this, 0,
+                                  new Intent(PERM).setPackage(getPackageName()), PendingIntent.FLAG_MUTABLE));
+                              return;
+                          }
+                          io.execute(() -> start(d, f));
                           return;
                       }
-                      status.setText("جاري قراءة الصور...");
-                      io.execute(() -> load(d));
-                      return;
-                  }
-                  status.setText("لم أجد كاميرا Nikon. تأكد من السلك وتفعيل OTG");
+                  say("لم أجد كاميرا. تأكد من السلك وتفعيل OTG");
               }
 
-              void load(UsbDevice d) {
+              void start(UsbDevice d, UsbInterface f) {
                   try {
-                      if (camera != null) camera.close();
-                      camera = new MtpDevice(d);
-                      UsbDeviceConnection con = usb.openDevice(d);
-                      if (con == null || !camera.open(con)) { say("تعذر فتح الكاميرا"); return; }
-                      List<MtpObjectInfo> found = new ArrayList<>();
-                      int[] storages = camera.getStorageIds();
-                      if (storages != null) for (int s : storages) {
-                          int[] handles = camera.getObjectHandles(s, 0, 0);
-                          if (handles == null) continue;
-                          int count = 0;
-                          for (int k = handles.length - 1; k >= 0 && count < 100; k--) {
-                              MtpObjectInfo info = camera.getObjectInfo(handles[k]);
-                              if (info == null || info.getFormat() == MtpConstants.FORMAT_ASSOCIATION) continue;
-                              found.add(info);
-                              count++;
-                          }
+                      if (con != null) con.close();
+                      con = usb.openDevice(d);
+                      con.claimInterface(f, true);
+                      for (int i = 0; i < f.getEndpointCount(); i++) {
+                          UsbEndpoint e = f.getEndpoint(i);
+                          if (e.getType() != UsbConstants.USB_ENDPOINT_XFER_BULK) continue;
+                          if (e.getDirection() == UsbConstants.USB_DIR_IN) in = e; else out = e;
                       }
-                      runOnUiThread(() -> {
-                          photos.clear();
-                          thumbs.clear();
-                          photos.addAll(found);
-                          adapter.notifyDataSetChanged();
-                          status.setText("عدد الملفات المعروضة: " + found.size());
-                      });
-                      for (MtpObjectInfo info : found) {
-                          byte[] t = camera.getThumbnail(info.getObjectHandle());
-                          if (t == null) continue;
-                          Bitmap bmp = BitmapFactory.decodeByteArray(t, 0, t.length);
-                          runOnUiThread(() -> {
-                              thumbs.put(info.getObjectHandle(), bmp);
-                              adapter.notifyDataSetChanged();
-                          });
-                      }
+                      nikon = d.getVendorId() == 0x04B0;
+                      tid = 0; live = false;
+                      cmd(0x1002, null, 1);
+                      known.clear(); thumbs.clear();
+                      List<Integer> all = list();
+                      known.addAll(all);
+                      List<Integer> newest = new ArrayList<>(all.subList(0, Math.min(120, all.size())));
+                      runOnUiThread(() -> { handles.clear(); handles.addAll(newest); adapter.notifyDataSetChanged(); });
+                      say("متصل: " + d.getProductName());
+                      for (int h : newest) io.execute(() -> thumb(h));
+                  } catch (Exception e) { say("خطأ اتصال: " + e.getMessage()); }
+              }
+
+              // PTP
+              void send(int type, int code, byte[] body) throws IOException {
+                  ByteBuffer b = ByteBuffer.allocate(12 + body.length).order(ByteOrder.LITTLE_ENDIAN);
+                  b.putInt(12 + body.length).putShort((short) type).putShort((short) code).putInt(tid).put(body);
+                  if (con.bulkTransfer(out, b.array(), b.capacity(), 5000) < 0) throw new IOException("انقطع الإرسال");
+              }
+              byte[] read() throws IOException {
+                  byte[] buf = new byte[16384];
+                  int n = 0;
+                  for (int i = 0; i < 3 && n == 0; i++) n = con.bulkTransfer(in, buf, buf.length, 8000);
+                  if (n < 12) throw new IOException("الكاميرا لا ترد");
+                  int len = le(buf).getInt(0);
+                  ByteArrayOutputStream o = new ByteArrayOutputStream();
+                  o.write(buf, 0, n);
+                  while (o.size() < len) {
+                      n = con.bulkTransfer(in, buf, buf.length, 8000);
+                      if (n < 0) throw new IOException("انقطع التحميل");
+                      o.write(buf, 0, n);
+                  }
+                  return o.toByteArray();
+              }
+              byte[] cmd(int op, byte[] data, int... params) throws IOException {
+                  tid++;
+                  ByteBuffer p = ByteBuffer.allocate(params.length * 4).order(ByteOrder.LITTLE_ENDIAN);
+                  for (int x : params) p.putInt(x);
+                  send(1, op, p.array());
+                  if (data != null) send(2, op, data);
+                  byte[] r = read(), result = null;
+                  if (le(r).getShort(4) == 2) { result = Arrays.copyOfRange(r, 12, r.length); r = read(); }
+                  resp = le(r).getShort(6) & 0xffff;
+                  return result;
+              }
+              static ByteBuffer le(byte[] b) { return ByteBuffer.wrap(b).order(ByteOrder.LITTLE_ENDIAN); }
+
+              List<Integer> list() throws IOException {
+                  List<Integer> l = new ArrayList<>();
+                  byte[] d = cmd(0x1007, null, -1, 0, 0);
+                  if (d != null) { ByteBuffer b = le(d); for (int n = b.getInt(); n > 0; n--) l.add(b.getInt()); }
+                  Collections.sort(l, Collections.reverseOrder());
+                  return l;
+              }
+              void thumb(int h) {
+                  try {
+                      byte[] i = cmd(0x1008, null, h);
+                      if (i == null || le(i).getShort(4) == 0x3001) { runOnUiThread(() -> { handles.remove((Integer) h); adapter.notifyDataSetChanged(); }); return; }
+                      int chars = i[52] & 255;
+                      names.put(h, new String(i, 53, Math.max(0, chars - 1) * 2, "UTF-16LE"));
+                      byte[] t = cmd(0x100A, null, h);
+                      if (t != null) { Bitmap m = BitmapFactory.decodeByteArray(t, 0, t.length); if (m != null) thumbs.put(h, m); }
+                      runOnUiThread(adapter::notifyDataSetChanged);
                   } catch (Exception e) { say("خطأ: " + e.getMessage()); }
               }
-
-              void download(MtpObjectInfo info) {
-                  status.setText("جاري تنزيل " + info.getName());
-                  io.execute(() -> {
-                      Uri uri = null;
-                      try {
-                          String n = info.getName().toLowerCase(Locale.US);
-                          String type = n.endsWith(".jpg") ? "image/jpeg" : n.endsWith(".mov") ? "video/quicktime" : "application/octet-stream";
-                          ContentValues v = new ContentValues();
-                          v.put(MediaStore.MediaColumns.DISPLAY_NAME, info.getName());
-                          v.put(MediaStore.MediaColumns.MIME_TYPE, type);
-                          v.put(MediaStore.MediaColumns.RELATIVE_PATH, "Download/NikonLink");
-                          uri = getContentResolver().insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, v);
-                          boolean ok;
-                          try (ParcelFileDescriptor fd = getContentResolver().openFileDescriptor(uri, "w")) {
-                              ok = camera.importFile(info.getObjectHandle(), fd);
-                          }
-                          if (!ok) getContentResolver().delete(uri, null, null);
-                          say(ok ? "تم الحفظ في Download/NikonLink" : "فشل التنزيل");
-                      } catch (Exception e) {
-                          if (uri != null) getContentResolver().delete(uri, null, null);
-                          say("خطأ: " + e.getMessage());
-                      }
-                  });
+              void added(int h) {
+                  if (!known.add(h)) return;
+                  runOnUiThread(() -> { handles.add(0, h); adapter.notifyDataSetChanged(); });
+                  thumb(h);
+                  say("وصلت صورة جديدة");
+                  if (!live) runOnUiThread(() -> open(h));
               }
 
-              void say(String s) { runOnUiThread(() -> status.setText(s)); }
+              void tick() {
+                  if (con == null) return;
+                  try {
+                      if (live) {
+                          byte[] d = cmd(0x9203, null);
+                          if (d != null) for (int i = 0; i < Math.min(1500, d.length - 1); i++)
+                              if (d[i] == (byte) 0xFF && d[i + 1] == (byte) 0xD8) {
+                                  Bitmap m = BitmapFactory.decodeByteArray(d, i, d.length - i);
+                                  runOnUiThread(() -> liveView.setImageBitmap(m));
+                                  break;
+                              }
+                      }
+                      if (++ticks % 15 != 0) return;
+                      if (nikon) {
+                          byte[] d = cmd(0x90C7, null);
+                          if (d == null) return;
+                          ByteBuffer b = le(d);
+                          for (int n = b.getShort() & 0xffff; n > 0; n--) {
+                              int code = b.getShort() & 0xffff, val = b.getInt();
+                              if (code == 0x4002) added(val);
+                          }
+                      } else for (int h : list()) added(h);
+                  } catch (Exception e) { live = false; say("انقطع الاتصال، اضغط اتصال"); con.close(); con = null; }
+              }
+
+              void capture() throws IOException {
+                  if (live) toggleLive();
+                  cmd(0x100E, null, 0, 0);
+                  say(resp == 0x2001 ? "تم التصوير..." : "لم يتم التصوير، تأكد من التركيز (رمز " + Integer.toHexString(resp) + ")");
+              }
+              void toggleLive() throws IOException {
+                  if (!nikon) { say("المعاينة الحية لكاميرات Nikon فقط حالياً"); return; }
+                  boolean on = !live;
+                  cmd(on ? 0x9201 : 0x9202, null);
+                  if (on && resp != 0x2001 && resp != 0x2019) { say("تعذرت المعاينة (رمز " + Integer.toHexString(resp) + ")"); return; }
+                  live = on;
+                  runOnUiThread(() -> liveView.setVisibility(on ? View.VISIBLE : View.GONE));
+              }
+
+              // Settings
+              static long num(ByteBuffer b, int type) {
+                  if (type == 1) return b.get();
+                  if (type == 2) return b.get() & 255;
+                  if (type == 3) return b.getShort();
+                  if (type == 4) return b.getShort() & 0xffff;
+                  if (type == 5) return b.getInt();
+                  return b.getInt() & 0xffffffffL;
+              }
+              static String show(int p, long v) {
+                  if (p == 0x5007) return "f/" + v / 100.0;
+                  if (p == 0xD100) {
+                      if (v == 0xffffffffL) return "Bulb";
+                      long n = v >> 16, d = v & 0xffff;
+                      return d == 1 ? n + " ث" : n + "/" + d;
+                  }
+                  if (p == 0x5010) return String.format(Locale.US, "%+.1f EV", v / 1000.0);
+                  if (p == 0x5001) return v + "%";
+                  if (p == 0x5008) return v / 100 + "mm";
+                  String[] names = null;
+                  if (p == 0x5005) names = new String[]{"", "يدوي", "تلقائي Auto", "", "نهار", "فلورسنت", "تنجستن", "فلاش"};
+                  if (p == 0x500B) names = new String[]{"", "متوسط", "مركزي Center", "مصفوفة Matrix", "نقطي Spot"};
+                  if (p == 0x500E) names = new String[]{"", "M يدوي", "P", "A فتحة", "S غالق"};
+                  if (names != null && v >= 0 && v < names.length) return names[(int) v];
+                  return String.valueOf(v);
+              }
+              void settings() throws IOException {
+                  int[] codes = {0x500F, 0x5007, 0xD100, 0x5010, 0x5005, 0x500B, 0x500E, 0x500A, 0x500C, 0x5008, 0x5001};
+                  String[] titles = {"ISO الحساسية", "فتحة العدسة Aperture", "سرعة الغالق Shutter", "تعويض التعريض", "توازن الأبيض WB", "قياس الإضاءة", "وضع التصوير", "وضع التركيز", "الفلاش", "البعد البؤري", "البطارية"};
+                  List<String> rows = new ArrayList<>();
+                  List<Object[]> data = new ArrayList<>();
+                  for (int k = 0; k < codes.length; k++) {
+                      byte[] d = cmd(0x1014, null, codes[k]);
+                      if (d == null) continue;
+                      ByteBuffer b = le(d);
+                      b.getShort();
+                      int type = b.getShort(), set = b.get();
+                      if (type < 1 || type > 6) continue;
+                      num(b, type);
+                      long cur = num(b, type);
+                      List<Long> vals = new ArrayList<>();
+                      int form = b.get();
+                      if (form == 2) for (int n = b.getShort(); n > 0; n--) vals.add(num(b, type));
+                      if (form == 1) {
+                          long min = num(b, type), max = num(b, type), step = num(b, type);
+                          for (long v = min; step > 0 && v <= max && vals.size() < 200; v += step) vals.add(v);
+                      }
+                      rows.add(titles[k] + ":  " + show(codes[k], cur));
+                      data.add(new Object[]{codes[k], type, set == 1 ? vals : new ArrayList<Long>(), titles[k]});
+                  }
+                  runOnUiThread(() -> new AlertDialog.Builder(this).setTitle("إعدادات الكاميرا")
+                      .setItems(rows.toArray(new String[0]), (x, i) -> choose(data.get(i))).show());
+              }
+              @SuppressWarnings("unchecked")
+              void choose(Object[] o) {
+                  int code = (Integer) o[0], type = (Integer) o[1];
+                  List<Long> vals = (List<Long>) o[2];
+                  if (vals.isEmpty()) { say("هذا الإعداد للقراءة فقط في الوضع الحالي"); return; }
+                  String[] t = new String[vals.size()];
+                  for (int i = 0; i < t.length; i++) t[i] = show(code, vals.get(i));
+                  new AlertDialog.Builder(this).setTitle((String) o[3]).setItems(t, (x, i) -> run(() -> {
+                      int size = type <= 2 ? 1 : type <= 4 ? 2 : 4;
+                      byte[] d = new byte[size];
+                      for (int k = 0; k < size; k++) d[k] = (byte) (vals.get(i) >> (8 * k));
+                      cmd(0x1016, d, code);
+                      say(resp == 0x2001 ? "تم التغيير: " + t[i] : "رفضت الكاميرا، غيّر قرص الوضع");
+                  })).show();
+              }
+
+              // Viewer
+              void open(int h) {
+                  run(() -> {
+                      say("جاري فتح الصورة...");
+                      byte[] d = cmd(0x1009, null, h);
+                      if (d == null) { say("تعذر تحميل الملف"); return; }
+                      BitmapFactory.Options opt = new BitmapFactory.Options();
+                      opt.inSampleSize = 2;
+                      Bitmap m = BitmapFactory.decodeByteArray(d, 0, d.length, opt);
+                      Bitmap shown = m != null ? m : thumbs.get(h);
+                      say(names.get(h));
+                      runOnUiThread(() -> viewer(shown, d, names.get(h)));
+                  });
+              }
+              void viewer(Bitmap m, byte[] d, String name) {
+                  Dialog dlg = new Dialog(this, android.R.style.Theme_Black_NoTitleBar_Fullscreen);
+                  LinearLayout box = new LinearLayout(this); box.setOrientation(1);
+                  ImageView v = new ImageView(this);
+                  v.setImageBitmap(m);
+                  ScaleGestureDetector zoom = new ScaleGestureDetector(this, new ScaleGestureDetector.SimpleOnScaleGestureListener() {
+                      public boolean onScale(ScaleGestureDetector s) {
+                          float z = Math.max(1, Math.min(8, v.getScaleX() * s.getScaleFactor()));
+                          v.setScaleX(z); v.setScaleY(z);
+                          if (z == 1) { v.setTranslationX(0); v.setTranslationY(0); }
+                          return true;
+                      }
+                  });
+                  float[] last = new float[2];
+                  FrameLayout area = new FrameLayout(this);
+                  area.addView(v);
+                  area.setOnTouchListener((x, e) -> {
+                      zoom.onTouchEvent(e);
+                      if (e.getActionMasked() == MotionEvent.ACTION_MOVE && e.getPointerCount() == 1 && !zoom.isInProgress() && v.getScaleX() > 1) {
+                          v.setTranslationX(v.getTranslationX() + e.getX() - last[0]);
+                          v.setTranslationY(v.getTranslationY() + e.getY() - last[1]);
+                      }
+                      last[0] = e.getX(); last[1] = e.getY();
+                      return true;
+                  });
+                  box.addView(area, new LinearLayout.LayoutParams(-1, 0, 1));
+                  LinearLayout bar = new LinearLayout(this);
+                  button(bar, "⬇ تنزيل", x -> save(d, name));
+                  button(bar, "إغلاق", x -> dlg.dismiss());
+                  box.addView(bar);
+                  dlg.setContentView(box);
+                  dlg.show();
+              }
+              void save(byte[] d, String name) {
+                  try {
+                      String n = String.valueOf(name).toLowerCase(Locale.US);
+                      ContentValues c = new ContentValues();
+                      c.put(MediaStore.MediaColumns.DISPLAY_NAME, name);
+                      c.put(MediaStore.MediaColumns.MIME_TYPE, n.endsWith(".jpg") ? "image/jpeg" : "application/octet-stream");
+                      c.put(MediaStore.MediaColumns.RELATIVE_PATH, "Download/NikonLink");
+                      Uri u = getContentResolver().insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, c);
+                      try (OutputStream o = getContentResolver().openOutputStream(u)) { o.write(d); }
+                      Toast.makeText(this, "تم الحفظ في Download/NikonLink", 1).show();
+                  } catch (Exception e) { Toast.makeText(this, "فشل: " + e.getMessage(), 1).show(); }
+              }
 
               protected void onDestroy() {
                   unregisterReceiver(receiver);
-                  io.shutdown();
+                  io.shutdownNow();
                   super.onDestroy();
               }
           }
