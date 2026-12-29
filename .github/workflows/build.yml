@@ -1,0 +1,225 @@
+name: Build APK
+on:
+  push:
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.7'
+      - name: Create project
+        run: |
+          mkdir -p app/src/main/java/com/nikonlink
+
+          cat > settings.gradle <<'EOF'
+          pluginManagement { repositories { google(); mavenCentral(); gradlePluginPortal() } }
+          dependencyResolutionManagement { repositories { google(); mavenCentral() } }
+          include ':app'
+          EOF
+
+          cat > app/build.gradle <<'EOF'
+          plugins { id 'com.android.application' version '8.5.2' }
+          android {
+              namespace 'com.nikonlink'
+              compileSdk 34
+              defaultConfig {
+                  applicationId 'com.nikonlink'
+                  minSdk 29
+                  targetSdk 34
+                  versionCode 1
+                  versionName '1.0'
+              }
+          }
+          EOF
+
+          cat > app/src/main/AndroidManifest.xml <<'EOF'
+          <manifest xmlns:android="http://schemas.android.com/apk/res/android">
+              <uses-feature android:name="android.hardware.usb.host" />
+              <application android:label="NikonLink" android:theme="@android:style/Theme.DeviceDefault">
+                  <activity android:name=".MainActivity" android:exported="true"
+                      android:configChanges="orientation|screenSize|keyboardHidden">
+                      <intent-filter>
+                          <action android:name="android.intent.action.MAIN" />
+                          <category android:name="android.intent.category.LAUNCHER" />
+                      </intent-filter>
+                  </activity>
+              </application>
+          </manifest>
+          EOF
+
+          cat > app/src/main/java/com/nikonlink/MainActivity.java <<'EOF'
+          package com.nikonlink;
+
+          import android.app.*;
+          import android.content.*;
+          import android.graphics.*;
+          import android.hardware.usb.*;
+          import android.mtp.*;
+          import android.net.Uri;
+          import android.os.*;
+          import android.provider.MediaStore;
+          import android.view.*;
+          import android.widget.*;
+          import java.util.*;
+          import java.util.concurrent.*;
+
+          public class MainActivity extends Activity {
+              static final String PERM = "com.nikonlink.USB";
+              final ExecutorService io = Executors.newSingleThreadExecutor();
+              final List<MtpObjectInfo> photos = new ArrayList<>();
+              final Map<Integer, Bitmap> thumbs = new HashMap<>();
+              UsbManager usb;
+              MtpDevice camera;
+              TextView status;
+              BaseAdapter adapter;
+
+              final BroadcastReceiver receiver = new BroadcastReceiver() {
+                  public void onReceive(Context c, Intent i) {
+                      if (i.getBooleanExtra(UsbManager.EXTRA_PERMISSION_GRANTED, false)) connect();
+                      else status.setText("لم يتم منح إذن USB");
+                  }
+              };
+
+              protected void onCreate(Bundle b) {
+                  super.onCreate(b);
+                  usb = (UsbManager) getSystemService(USB_SERVICE);
+                  LinearLayout root = new LinearLayout(this);
+                  root.setOrientation(LinearLayout.VERTICAL);
+                  Button btn = new Button(this);
+                  btn.setText("اتصال / تحديث");
+                  btn.setOnClickListener(v -> connect());
+                  status = new TextView(this);
+                  status.setPadding(24, 16, 24, 16);
+                  status.setText("وصّل الكاميرا وشغّلها ثم اضغط اتصال");
+                  ListView list = new ListView(this);
+                  adapter = new BaseAdapter() {
+                      public int getCount() { return photos.size(); }
+                      public Object getItem(int p) { return photos.get(p); }
+                      public long getItemId(int p) { return p; }
+                      public View getView(int p, View old, ViewGroup parent) {
+                          MtpObjectInfo info = photos.get(p);
+                          LinearLayout row = new LinearLayout(MainActivity.this);
+                          row.setGravity(Gravity.CENTER_VERTICAL);
+                          row.setPadding(16, 12, 16, 12);
+                          ImageView img = new ImageView(MainActivity.this);
+                          img.setImageBitmap(thumbs.get(info.getObjectHandle()));
+                          row.addView(img, new LinearLayout.LayoutParams(320, 214));
+                          TextView name = new TextView(MainActivity.this);
+                          name.setText(info.getName() + "\nاضغط للتنزيل");
+                          name.setPadding(24, 0, 24, 0);
+                          row.addView(name);
+                          return row;
+                      }
+                  };
+                  list.setAdapter(adapter);
+                  list.setOnItemClickListener((a, v, p, id) -> download(photos.get(p)));
+                  root.addView(btn);
+                  root.addView(status);
+                  root.addView(list);
+                  setContentView(root);
+                  IntentFilter f = new IntentFilter(PERM);
+                  if (Build.VERSION.SDK_INT >= 33) registerReceiver(receiver, f, Context.RECEIVER_NOT_EXPORTED);
+                  else registerReceiver(receiver, f);
+              }
+
+              void connect() {
+                  for (UsbDevice d : usb.getDeviceList().values()) {
+                      if (d.getVendorId() != 0x04B0) continue; // Nikon
+                      if (!usb.hasPermission(d)) {
+                          Intent i = new Intent(PERM).setPackage(getPackageName());
+                          int flags = Build.VERSION.SDK_INT >= 31 ? PendingIntent.FLAG_MUTABLE : 0;
+                          usb.requestPermission(d, PendingIntent.getBroadcast(this, 0, i, flags));
+                          return;
+                      }
+                      status.setText("جاري قراءة الصور...");
+                      io.execute(() -> load(d));
+                      return;
+                  }
+                  status.setText("لم أجد كاميرا Nikon. تأكد من السلك وتفعيل OTG");
+              }
+
+              void load(UsbDevice d) {
+                  try {
+                      if (camera != null) camera.close();
+                      camera = new MtpDevice(d);
+                      UsbDeviceConnection con = usb.openDevice(d);
+                      if (con == null || !camera.open(con)) { say("تعذر فتح الكاميرا"); return; }
+                      List<MtpObjectInfo> found = new ArrayList<>();
+                      int[] storages = camera.getStorageIds();
+                      if (storages != null) for (int s : storages) {
+                          int[] handles = camera.getObjectHandles(s, 0, 0);
+                          if (handles == null) continue;
+                          int count = 0;
+                          for (int k = handles.length - 1; k >= 0 && count < 100; k--) {
+                              MtpObjectInfo info = camera.getObjectInfo(handles[k]);
+                              if (info == null || info.getFormat() == MtpConstants.FORMAT_ASSOCIATION) continue;
+                              found.add(info);
+                              count++;
+                          }
+                      }
+                      runOnUiThread(() -> {
+                          photos.clear();
+                          thumbs.clear();
+                          photos.addAll(found);
+                          adapter.notifyDataSetChanged();
+                          status.setText("عدد الملفات المعروضة: " + found.size());
+                      });
+                      for (MtpObjectInfo info : found) {
+                          byte[] t = camera.getThumbnail(info.getObjectHandle());
+                          if (t == null) continue;
+                          Bitmap bmp = BitmapFactory.decodeByteArray(t, 0, t.length);
+                          runOnUiThread(() -> {
+                              thumbs.put(info.getObjectHandle(), bmp);
+                              adapter.notifyDataSetChanged();
+                          });
+                      }
+                  } catch (Exception e) { say("خطأ: " + e.getMessage()); }
+              }
+
+              void download(MtpObjectInfo info) {
+                  status.setText("جاري تنزيل " + info.getName());
+                  io.execute(() -> {
+                      Uri uri = null;
+                      try {
+                          String n = info.getName().toLowerCase(Locale.US);
+                          String type = n.endsWith(".jpg") ? "image/jpeg" : n.endsWith(".mov") ? "video/quicktime" : "application/octet-stream";
+                          ContentValues v = new ContentValues();
+                          v.put(MediaStore.MediaColumns.DISPLAY_NAME, info.getName());
+                          v.put(MediaStore.MediaColumns.MIME_TYPE, type);
+                          v.put(MediaStore.MediaColumns.RELATIVE_PATH, "Download/NikonLink");
+                          uri = getContentResolver().insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, v);
+                          boolean ok;
+                          try (ParcelFileDescriptor fd = getContentResolver().openFileDescriptor(uri, "w")) {
+                              ok = camera.importFile(info.getObjectHandle(), fd);
+                          }
+                          if (!ok) getContentResolver().delete(uri, null, null);
+                          say(ok ? "تم الحفظ في Download/NikonLink" : "فشل التنزيل");
+                      } catch (Exception e) {
+                          if (uri != null) getContentResolver().delete(uri, null, null);
+                          say("خطأ: " + e.getMessage());
+                      }
+                  });
+              }
+
+              void say(String s) { runOnUiThread(() -> status.setText(s)); }
+
+              protected void onDestroy() {
+                  unregisterReceiver(receiver);
+                  io.shutdown();
+                  super.onDestroy();
+              }
+          }
+          EOF
+      - name: Build
+        run: gradle assembleDebug --no-daemon
+      - uses: actions/upload-artifact@v4
+        with:
+          name: NikonLink-apk
+          path: app/build/outputs/apk/debug/app-debug.apk
