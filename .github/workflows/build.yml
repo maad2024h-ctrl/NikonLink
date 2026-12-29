@@ -23,14 +23,14 @@ jobs:
           android {
               namespace 'com.nikonlink'
               compileSdk 34
-              defaultConfig { applicationId 'com.nikonlink'; minSdk 29; targetSdk 34; versionCode 3; versionName '3.0' }
+              defaultConfig { applicationId 'com.nikonlink'; minSdk 29; targetSdk 34; versionCode 4; versionName '4.0' }
           }
           EOF
           cat > app/src/main/AndroidManifest.xml <<'EOF'
           <manifest xmlns:android="http://schemas.android.com/apk/res/android">
               <uses-feature android:name="android.hardware.usb.host" />
-              <application android:label="NikonLink" android:theme="@android:style/Theme.DeviceDefault">
-                  <activity android:name=".Pro" android:exported="true" android:configChanges="orientation|screenSize|keyboardHidden">
+              <application android:label="NikonLink" android:theme="@android:style/Theme.DeviceDefault.NoActionBar">
+                  <activity android:name=".UI" android:exported="true" android:configChanges="orientation|screenSize|keyboardHidden">
                       <intent-filter>
                           <action android:name="android.intent.action.MAIN" />
                           <category android:name="android.intent.category.LAUNCHER" />
@@ -75,15 +75,10 @@ jobs:
                   super.onCreate(b);
                   getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
                   usb = (UsbManager) getSystemService(USB_SERVICE);
-                  LinearLayout root = new LinearLayout(this); root.setOrientation(1);
-                  LinearLayout bar = new LinearLayout(this);
-                  button(bar, "اتصال", v -> connect());
-                  button(bar, "📷 تصوير", v -> run(this::capture));
-                  button(bar, "معاينة حية", v -> run(this::toggleLive));
-                  button(bar, "الإعدادات", v -> run(this::settings));
+                  LinearLayout root = new LinearLayout(this);
                   status = new TextView(this); status.setPadding(24, 12, 24, 12);
-                  status.setText("وصّل الكاميرا وشغّلها ثم اضغط اتصال");
-                  liveView = new ImageView(this); liveView.setVisibility(View.GONE);
+                  status.setText("وصّل الكاميرا وشغّلها ثم اضغط سلك USB");
+                  liveView = new ImageView(this);
                   grid = new GridView(this); grid.setNumColumns(3);
                   adapter = new BaseAdapter() {
                       public int getCount() { return handles.size(); }
@@ -100,10 +95,7 @@ jobs:
                   };
                   grid.setAdapter(adapter);
                   grid.setOnItemClickListener((a, v, p, id) -> open(handles.get(p)));
-                  root.addView(bar); root.addView(status);
-                  root.addView(liveView, new LinearLayout.LayoutParams(-1, 700));
-                  root.addView(grid);
-                  setContentView(root);
+                  root.addView(status); root.addView(liveView); root.addView(grid);
                   IntentFilter f = new IntentFilter(PERM);
                   f.addAction(UsbManager.ACTION_USB_DEVICE_ATTACHED);
                   if (Build.VERSION.SDK_INT >= 33) registerReceiver(receiver, f, Context.RECEIVER_EXPORTED);
@@ -118,7 +110,7 @@ jobs:
               interface Job { void go() throws Exception; }
               void run(Job j) {
                   io.execute(() -> { try {
-                      if (con == null) say("اضغط اتصال أولاً"); else j.go();
+                      if (con == null) say("وصّل الكاميرا أولاً"); else j.go();
                   } catch (Exception e) { say("خطأ: " + e.getMessage()); } });
               }
               void say(String s) { runOnUiThread(() -> status.setText(s)); }
@@ -171,7 +163,7 @@ jobs:
               byte[] read() throws IOException {
                   byte[] buf = new byte[16384];
                   int n = 0;
-                  for (int i = 0; i < 3 && n == 0; i++) n = con.bulkTransfer(in, buf, buf.length, 8000);
+                  for (int i = 0; i < 3 && n <= 0; i++) n = con.bulkTransfer(in, buf, buf.length, 8000);
                   if (n < 12) throw new IOException("الكاميرا لا ترد");
                   int len = le(buf).getInt(0);
                   ByteArrayOutputStream o = new ByteArrayOutputStream();
@@ -244,13 +236,12 @@ jobs:
                               if (code == 0x4002) added(val);
                           }
                       } else for (int h : list()) added(h);
-                  } catch (Exception e) { live = false; say("انقطع الاتصال، اضغط اتصال"); con.close(); con = null; }
+                  } catch (Exception e) { live = false; say("انقطع الاتصال، اضغط سلك USB"); con.close(); con = null; }
               }
 
               void capture() throws IOException {
                   if (live) toggleLive();
                   cmd(0x100E, null, 0, 0);
-                  say(resp == 0x2001 ? "تم التصوير..." : "لم يتم التصوير، تأكد من التركيز (رمز " + Integer.toHexString(resp) + ")");
               }
               void toggleLive() throws IOException {
                   if (!nikon) { say("المعاينة الحية لكاميرات Nikon فقط حالياً"); return; }
@@ -258,10 +249,8 @@ jobs:
                   cmd(on ? 0x9201 : 0x9202, null);
                   if (on && resp != 0x2001 && resp != 0x2019) { say("تعذرت المعاينة (رمز " + Integer.toHexString(resp) + ")"); return; }
                   live = on;
-                  runOnUiThread(() -> liveView.setVisibility(on ? View.VISIBLE : View.GONE));
               }
 
-              // Settings (the screen itself is in Pro.java)
               static long num(ByteBuffer b, int type) {
                   if (type == 1) return b.get();
                   if (type == 2) return b.get() & 255;
@@ -287,7 +276,6 @@ jobs:
                   if (names != null && v >= 0 && v < names.length) return names[(int) v];
                   return String.valueOf(v);
               }
-              void settings() throws IOException { }
 
               // Viewer
               void open(int h) {
@@ -362,8 +350,6 @@ jobs:
           import android.app.*;
           import android.content.*;
           import android.os.*;
-          import android.view.*;
-          import android.widget.*;
           import java.nio.*;
           import java.text.SimpleDateFormat;
           import java.util.*;
@@ -398,34 +384,6 @@ jobs:
               protected void onCreate(Bundle b) {
                   super.onCreate(b);
                   prefs = getSharedPreferences("cameras", MODE_PRIVATE);
-                  LinearLayout root = (LinearLayout) ((ViewGroup) findViewById(android.R.id.content)).getChildAt(0);
-                  LinearLayout one = new LinearLayout(this), two = new LinearLayout(this);
-                  button(one, "🎥 فيديو", v -> run(this::video));
-                  button(one, "🎯 فوكس", v -> run(() -> {
-                      cmd(0x90C1, null);
-                      say(resp == 0x2001 ? "تم التركيز" : "تعذر التركيز");
-                  }));
-                  button(two, "✨ أحسن إعدادات", v -> suggest());
-                  button(two, "↩ استعادة", v -> run(this::restore));
-                  button(two, "كاميراتي", v -> history());
-                  root.addView(one, 1);
-                  root.addView(two, 2);
-                  ScaleGestureDetector zoom = new ScaleGestureDetector(this, new ScaleGestureDetector.SimpleOnScaleGestureListener() {
-                      public boolean onScale(ScaleGestureDetector s) {
-                          float z = Math.max(1, Math.min(5, liveView.getScaleX() * s.getScaleFactor()));
-                          liveView.setScaleX(z);
-                          liveView.setScaleY(z);
-                          return true;
-                      }
-                  });
-                  // the frame keeps a zoomed preview from covering the buttons
-                  int at = root.indexOfChild(liveView);
-                  ViewGroup.LayoutParams size = liveView.getLayoutParams();
-                  root.removeView(liveView);
-                  FrameLayout frame = new FrameLayout(this);
-                  frame.addView(liveView, new FrameLayout.LayoutParams(-1, size.height));
-                  root.addView(frame, at, new LinearLayout.LayoutParams(-1, -2));
-                  liveView.setOnTouchListener((v, e) -> zoom.onTouchEvent(e));
               }
 
               Prop prop(int code) throws Exception {
@@ -503,7 +461,6 @@ jobs:
 
               void suggest() {
                   String[] scenes = {"داخل البيت", "خارج في الشمس", "شيء يتحرك"};
-                  // ISO, aperture x100, shutter as 1/n, white balance (2 = auto)
                   int[][] s = {{1600, 400, 125, 2}, {100, 800, 500, 2}, {800, 400, 1000, 2}};
                   new AlertDialog.Builder(this).setTitle("ماذا تصوّر؟").setItems(scenes, (x, i) -> run(() -> {
                       int[] codes = {0x500F, 0x5007, 0xD100, 0x5005};
@@ -577,21 +534,6 @@ jobs:
                       (x, i) -> new AlertDialog.Builder(this).setMessage(all.get(i)).setPositiveButton("إغلاق", null).show()).show();
               }
 
-              void video() throws Exception {
-                  if (recording) {
-                      cmd(0x920B, null);
-                      if (resp == 0x2001) recording = false;
-                      say(recording ? "تعذر إيقاف التسجيل" : "توقف التسجيل، الفيديو في بطاقة الكاميرا");
-                      return;
-                  }
-                  if (!live) toggleLive();
-                  if (!live) return;
-                  Thread.sleep(1000);
-                  cmd(0x920A, null);
-                  recording = resp == 0x2001;
-                  say(recording ? "● يتم التسجيل، اضغط فيديو للإيقاف" : "تعذر التسجيل (رمز " + Integer.toHexString(resp) + ")");
-              }
-
               void capture() throws java.io.IOException {
                   if (recording) { say("أوقف الفيديو أولاً"); return; }
                   super.capture();
@@ -608,13 +550,273 @@ jobs:
                   else super.open(h);
               }
 
-              // Leaving the app ends live view, so the camera's viewfinder works again
               protected void onStop() {
                   super.onStop();
                   if (live) run(() -> {
                       if (recording) { cmd(0x920B, null); recording = false; }
                       toggleLive();
                   });
+              }
+          }
+          EOF
+          cat > app/src/main/java/com/nikonlink/UI.java <<'EOF'
+          package com.nikonlink;
+
+          import android.app.*;
+          import android.content.*;
+          import android.graphics.*;
+          import android.graphics.drawable.*;
+          import android.net.Uri;
+          import android.os.Bundle;
+          import android.view.*;
+          import android.widget.*;
+          import java.io.IOException;
+          import java.nio.ByteBuffer;
+
+          public class UI extends Pro {
+              static final int BG = 0xFF0E0F12, CARD = 0xFF1B1D22, ACCENT = 0xFFFFC400, RED = 0xFFE5383B;
+              boolean videoMode;
+              int delay;
+              View lines;
+              TextView shutter, photoTab, videoTab;
+
+              int dp(int v) { return (int) (v * getResources().getDisplayMetrics().density); }
+
+              GradientDrawable shape(int color, int radius) {
+                  GradientDrawable g = new GradientDrawable();
+                  g.setColor(color);
+                  g.setCornerRadius(dp(radius));
+                  return g;
+              }
+
+              TextView chip(LinearLayout row, String text, Runnable action) {
+                  TextView t = new TextView(this);
+                  t.setText(text);
+                  t.setTextColor(Color.WHITE);
+                  t.setTextSize(13);
+                  t.setGravity(Gravity.CENTER);
+                  t.setBackground(shape(CARD, 14));
+                  t.setOnClickListener(v -> action.run());
+                  LinearLayout.LayoutParams p = new LinearLayout.LayoutParams(0, dp(52), 1);
+                  p.setMargins(dp(4), dp(4), dp(4), dp(4));
+                  row.addView(t, p);
+                  return t;
+              }
+
+              static void unhook(View v) { ((ViewGroup) v.getParent()).removeView(v); }
+
+              protected void onCreate(Bundle b) {
+                  super.onCreate(b);
+                  getWindow().setStatusBarColor(BG);
+                  getWindow().setNavigationBarColor(BG);
+                  unhook(status);
+                  unhook(liveView);
+                  unhook(grid);
+
+                  LinearLayout root = new LinearLayout(this);
+                  root.setOrientation(1);
+                  root.setBackgroundColor(BG);
+                  root.setLayoutDirection(View.LAYOUT_DIRECTION_RTL);
+                  root.setPadding(dp(8), dp(8), dp(8), dp(8));
+
+                  LinearLayout top = new LinearLayout(this);
+                  chip(top, "🔌 سلك USB", this::connect);
+                  chip(top, "📶 اتصال عن بعد", this::remote);
+                  TextView timer = chip(top, "⏱ بدون", () -> {});
+                  timer.setOnClickListener(v -> {
+                      delay = delay == 0 ? 3 : delay == 3 ? 10 : 0;
+                      timer.setText(delay == 0 ? "⏱ بدون" : "⏱ " + delay + " ث");
+                  });
+                  chip(top, "▦ شبكة", () -> lines.setVisibility(
+                      lines.getVisibility() == View.GONE ? View.VISIBLE : View.GONE));
+                  root.addView(top);
+
+                  status.setTextColor(0xFFB8BCC6);
+                  status.setGravity(Gravity.CENTER);
+                  root.addView(status);
+
+                  // preview is always on screen; the gallery covers it when opened
+                  FrameLayout stage = new FrameLayout(this);
+                  stage.setBackground(shape(Color.BLACK, 18));
+                  stage.setClipToOutline(true);
+                  TextView hint = new TextView(this);
+                  hint.setText("المعاينة تظهر هنا بعد توصيل الكاميرا");
+                  hint.setTextColor(0xFF6B707B);
+                  hint.setGravity(Gravity.CENTER);
+                  stage.addView(hint);
+                  liveView.setVisibility(View.VISIBLE);
+                  stage.addView(liveView, new FrameLayout.LayoutParams(-1, -1));
+                  lines = new View(this) {
+                      final Paint paint = new Paint();
+                      protected void onDraw(Canvas c) {
+                          paint.setColor(0x80FFFFFF);
+                          paint.setStrokeWidth(dp(1));
+                          for (int i = 1; i < 3; i++) {
+                              c.drawLine(getWidth() * i / 3f, 0, getWidth() * i / 3f, getHeight(), paint);
+                              c.drawLine(0, getHeight() * i / 3f, getWidth(), getHeight() * i / 3f, paint);
+                          }
+                      }
+                  };
+                  lines.setVisibility(View.GONE);
+                  stage.addView(lines, new FrameLayout.LayoutParams(-1, -1));
+                  ScaleGestureDetector zoom = new ScaleGestureDetector(this, new ScaleGestureDetector.SimpleOnScaleGestureListener() {
+                      public boolean onScale(ScaleGestureDetector z) {
+                          float n = Math.max(1, Math.min(5, liveView.getScaleX() * z.getScaleFactor()));
+                          liveView.setScaleX(n);
+                          liveView.setScaleY(n);
+                          return true;
+                      }
+                  });
+                  stage.setOnTouchListener((v, e) -> { zoom.onTouchEvent(e); return true; });
+                  grid.setBackgroundColor(BG);
+                  grid.setVisibility(View.GONE);
+                  stage.addView(grid, new FrameLayout.LayoutParams(-1, -1));
+                  root.addView(stage, new LinearLayout.LayoutParams(-1, 0, 1));
+
+                  LinearLayout modes = new LinearLayout(this);
+                  photoTab = chip(modes, "صورة", () -> mode(false));
+                  videoTab = chip(modes, "فيديو", () -> mode(true));
+                  root.addView(modes);
+
+                  LinearLayout shoot = new LinearLayout(this);
+                  shoot.setGravity(Gravity.CENTER_VERTICAL);
+                  chip(shoot, "🎯 فوكس", () -> run(() -> {
+                      cmd(0x90C1, null);
+                      say(resp == 0x2001 ? "تم التركيز" : "تعذر التركيز");
+                  }));
+                  shutter = new TextView(this);
+                  shutter.setOnClickListener(v -> {
+                      grid.setVisibility(View.GONE);
+                      if (videoMode) run(this::video);
+                      else {
+                          if (delay > 0) say("التصوير بعد " + delay + " ثواني...");
+                          io.schedule(() -> run(this::capture), delay, java.util.concurrent.TimeUnit.SECONDS);
+                      }
+                  });
+                  LinearLayout.LayoutParams round = new LinearLayout.LayoutParams(dp(76), dp(76));
+                  round.setMargins(dp(24), dp(4), dp(24), dp(4));
+                  shoot.addView(shutter, round);
+                  chip(shoot, "🖼 الصور", () -> grid.setVisibility(
+                      grid.getVisibility() == View.GONE ? View.VISIBLE : View.GONE));
+                  root.addView(shoot);
+
+                  LinearLayout nav = new LinearLayout(this);
+                  chip(nav, "⚙ الإعدادات", () -> run(this::settings));
+                  chip(nav, "✨ أحسن ضبط", this::suggest);
+                  chip(nav, "↩ استعادة", () -> run(this::restore));
+                  chip(nav, "📚 كاميراتي", this::history);
+                  root.addView(nav);
+
+                  setContentView(root);
+                  mode(false);
+              }
+
+              void mode(boolean video) {
+                  if (recording) { say("أوقف الفيديو أولاً"); return; }
+                  videoMode = video;
+                  photoTab.setTextColor(video ? Color.WHITE : ACCENT);
+                  videoTab.setTextColor(video ? ACCENT : Color.WHITE);
+                  paintShutter();
+              }
+
+              void paintShutter() {
+                  GradientDrawable g = shape(videoMode ? RED : Color.WHITE, recording ? 14 : 38);
+                  g.setStroke(dp(5), 0xFF5A5E68);
+                  shutter.setBackground(g);
+              }
+
+              // start live view automatically
+              void preview() {
+                  try {
+                      if (con != null && nikon && !live) toggleLive();
+                  } catch (Exception e) { say("تعذرت المعاينة: " + e.getMessage()); }
+              }
+
+              void start(android.hardware.usb.UsbDevice d, android.hardware.usb.UsbInterface f) {
+                  super.start(d, f);
+                  preview();
+              }
+
+              protected void onStart() {
+                  super.onStart();
+                  io.execute(this::preview);
+              }
+
+              void capture() throws IOException {
+                  super.capture();
+                  String result = resp == 0x2001 ? "تم التصوير" : "لم يتم التصوير، تأكد من التركيز";
+                  try { Thread.sleep(1500); } catch (InterruptedException e) { return; }
+                  preview();
+                  say(result);
+              }
+
+              // true if the camera lists this command in its device info
+              boolean supports(int op) throws IOException {
+                  byte[] d = cmd(0x1001, null);
+                  if (d == null) return true;
+                  ByteBuffer b = le(d);
+                  b.position(8);
+                  int chars = b.get() & 255;
+                  b.position(b.position() + chars * 2 + 2);
+                  for (int n = b.getInt(); n > 0; n--)
+                      if ((b.getShort() & 0xffff) == op) return true;
+                  return false;
+              }
+
+              void video() throws Exception {
+                  if (recording) {
+                      cmd(0x920B, null);
+                      if (resp == 0x2001) recording = false;
+                      say(recording ? "تعذر إيقاف التسجيل" : "توقف التسجيل، الفيديو في بطاقة الكاميرا");
+                  } else {
+                      if (!nikon || !supports(0x920A)) {
+                          say("كاميرتك لا تدعم بدء الفيديو من الهاتف. سجّل من زر الكاميرا");
+                          return;
+                      }
+                      preview();
+                      if (!live) return;
+                      cmd(0x1016, new byte[]{0}, 0xD10B); // record to memory card
+                      Thread.sleep(1500);
+                      cmd(0x920A, null);
+                      int code = resp;
+                      recording = code == 0x2001;
+                      if (recording) say("● يتم التسجيل");
+                      else {
+                          byte[] why = cmd(0x1015, null, 0xD0A4);
+                          say("رفضت الكاميرا التسجيل. رمز " + Integer.toHexString(code)
+                              + (why != null && why.length >= 4 ? " / سبب " + Integer.toHexString(le(why).getInt()) : "")
+                              + "\nتأكد من وضع الفيديو في الكاميرا ووجود بطاقة فيها مساحة");
+                      }
+                  }
+                  runOnUiThread(this::paintShutter);
+              }
+
+              void remote() {
+                  String[] brands = {"Nikon", "Canon", "Sony", "نوع آخر"};
+                  String[] apps = {"SnapBridge", "Canon Camera Connect", "Sony Creators App", ""};
+                  new AlertDialog.Builder(this).setTitle("ما نوع كاميرتك؟").setItems(brands, (x, i) -> {
+                      EditText model = new EditText(this);
+                      model.setHint("اكتب الموديل، مثل D5600");
+                      new AlertDialog.Builder(this).setTitle(brands[i]).setView(model)
+                          .setPositiveButton("التالي", (y, w) -> steps(model.getText().toString(), apps[i])).show();
+                  }).show();
+              }
+
+              void steps(String model, String app) {
+                  String name = app.isEmpty() ? "تطبيق الشركة المصنعة" : app;
+                  String text = "الاتصال اللاسلكي يعمل عبر " + name + " وليس داخل NikonLink حالياً.\n\n"
+                      + "1. تأكد أن " + model + " فيها Wi-Fi أو Bluetooth.\n"
+                      + "2. من قائمة الكاميرا فعّل الاتصال اللاسلكي.\n"
+                      + "3. فعّل البلوتوث والواي فاي في الهاتف.\n"
+                      + "4. افتح " + name + " واختر إضافة كاميرا واتبع الخطوات.";
+                  AlertDialog.Builder a = new AlertDialog.Builder(this).setTitle("طريقة الاتصال")
+                      .setMessage(text).setNegativeButton("إغلاق", null);
+                  if (!app.isEmpty()) a.setPositiveButton("فتح في المتجر", (x, w) -> {
+                      try {
+                          startActivity(new Intent(Intent.ACTION_VIEW, Uri.parse("market://search?q=" + Uri.encode(app))));
+                      } catch (ActivityNotFoundException e) { say("لم أجد متجر التطبيقات"); }
+                  });
+                  a.show();
               }
           }
           EOF
