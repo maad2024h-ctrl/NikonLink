@@ -23,7 +23,7 @@ jobs:
           android {
               namespace 'com.nikonlink'
               compileSdk 34
-              defaultConfig { applicationId 'com.nikonlink'; minSdk 29; targetSdk 34; versionCode 4; versionName '4.0' }
+              defaultConfig { applicationId 'com.nikonlink'; minSdk 29; targetSdk 34; versionCode 5; versionName '5.0' }
           }
           EOF
           cat > app/src/main/AndroidManifest.xml <<'EOF'
@@ -211,7 +211,6 @@ jobs:
                   runOnUiThread(() -> { handles.add(0, h); adapter.notifyDataSetChanged(); });
                   thumb(h);
                   say("وصلت صورة جديدة");
-                  if (!live) runOnUiThread(() -> open(h));
               }
 
               void tick() {
@@ -576,6 +575,8 @@ jobs:
           public class UI extends Pro {
               static final int BG = 0xFF0E0F12, CARD = 0xFF1B1D22, ACCENT = 0xFFFFC400, RED = 0xFFE5383B;
               boolean videoMode;
+              volatile boolean viewfinder;
+              TextView eye;
               int delay;
               View lines;
               TextView shutter, photoTab, videoTab;
@@ -676,6 +677,9 @@ jobs:
                   LinearLayout modes = new LinearLayout(this);
                   photoTab = chip(modes, "صورة", () -> mode(false));
                   videoTab = chip(modes, "فيديو", () -> mode(true));
+                  eye = chip(modes, "", this::switchView);
+                  viewfinder = prefs.getBoolean("viewfinder", false);
+                  paintEye();
                   root.addView(modes);
 
                   LinearLayout shoot = new LinearLayout(this);
@@ -725,10 +729,30 @@ jobs:
                   shutter.setBackground(g);
               }
 
+              void paintEye() {
+                  eye.setText(viewfinder ? "👁 النظر: الكاميرا" : "📱 النظر: الهاتف");
+              }
+
+              // a DSLR cannot feed the optical viewfinder and the phone at the same time
+              void switchView() {
+                  if (recording) { say("أوقف الفيديو أولاً"); return; }
+                  viewfinder = !viewfinder;
+                  prefs.edit().putBoolean("viewfinder", viewfinder).apply();
+                  paintEye();
+                  io.execute(() -> {
+                      try {
+                          if (!viewfinder) { preview(); return; }
+                          if (live) toggleLive();
+                          runOnUiThread(() -> liveView.setImageBitmap(null));
+                          say("انظر من عدسة الكاميرا وصوّر من زرها أو من الهاتف");
+                      } catch (Exception e) { say("خطأ: " + e.getMessage()); }
+                  });
+              }
+
               // start live view automatically
               void preview() {
                   try {
-                      if (con != null && nikon && !live) toggleLive();
+                      if (con != null && nikon && !live && !viewfinder) toggleLive();
                   } catch (Exception e) { say("تعذرت المعاينة: " + e.getMessage()); }
               }
 
@@ -773,8 +797,15 @@ jobs:
                           say("كاميرتك لا تدعم بدء الفيديو من الهاتف. سجّل من زر الكاميرا");
                           return;
                       }
+                      viewfinder = false;
+                      runOnUiThread(this::paintEye);
                       preview();
                       if (!live) return;
+                      byte[] lever = cmd(0x1015, null, 0xD1A6);
+                      if (lever != null && lever.length > 0 && lever[0] == 0) {
+                          say("حرّك ذراع Lv في الكاميرا إلى رمز الفيديو 🎥 ثم اضغط التسجيل");
+                          return;
+                      }
                       cmd(0x1016, new byte[]{0}, 0xD10B); // record to memory card
                       Thread.sleep(1500);
                       cmd(0x920A, null);
@@ -826,4 +857,3 @@ jobs:
         with:
           name: NikonLink-apk
           path: app/build/outputs/apk/debug/app-debug.apk
- 
